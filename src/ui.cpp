@@ -34,6 +34,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
@@ -7147,6 +7148,7 @@ static void UpdateArcBar();
 // Swap our sidebar controls over right before the next frame is drawn, so no stale or half-styled
 // frame is ever shown.
 static void StyleStartPages();
+static void ScheduleNewTabShortcuts();
 static void UpdateArcWindows();
 static void ScheduleArcAdopt() {
     if (t_adoptPending || (!Engine_TweakOn(L"arcUrlBar") && !Engine_TweakOn(L"floatingNewTab"))) return;
@@ -7173,6 +7175,7 @@ void Ui_ElementAdded(const std::wstring& name) {
         if (n++ < 40) Log("arc: %s added (%.0f)", N(name).c_str(), NowMs());
         ScheduleArcAdopt();
     }
+    if (name == L"VariantHost" || name == L"CommandBarContainerRoot") ScheduleNewTabShortcuts();
     if (name == L"ActionsRow") ScheduleHoverCards();
     if (name == L"DialogOTPCountdownRoot") ScheduleCreateProfileEmoji();  // (a dialog: maybe Create Profile)
     if (name == L"ColorSwatchStack" && Engine_TweakOn(L"profileEmoji"))  // Settings > Profiles: the Emoji row with the rest
@@ -8201,32 +8204,41 @@ void Ui_OpenInNewTab(const std::wstring& text) {
 }
 
 // ---------------------------------------------------------------- website shortcuts on New Tab
-// Dia's New Tab page stays: its box moves up a little and a row of website shortcuts sits under it.
-// The shortcuts come from shortcuts.txt next to the add-on, one "Name | address" per line.
+// Dia's New Tab page stays: its box is moved up and up to 8 website shortcuts (2 rows of 4) sit under it.
+// They are kept in shortcuts.txt next to the add-on, one "Name | address | icon" per line (icon optional:
+// an emoji or text, or an image address). Right-click a shortcut to edit or remove it; "+" adds one.
 
-static const double kShortcutLift = 60, kShortcutGap = 20, kShortcutWidth = 76;
-static const size_t kShortcutMax = 8;
+static const double kShortcutLift = 60, kShortcutGap = 20, kShortcutWidth = 84, kShortcutSpacing = 8;
+static const size_t kShortcutMax = 8, kShortcutPerRow = 4;
+
+struct Shortcut {
+    std::wstring name, url, icon;
+};
 
 struct ShortcutRow {
     winrt::weak_ref<mux::FrameworkElement> box;  // Dia's CommandBarContainerRoot
     winrt::weak_ref<muxc::Panel> page;           // its parent
     muxc::Canvas layer{nullptr};                 // takes no room, so Dia's layout is unchanged
-    muxc::StackPanel row{nullptr};
+    muxc::StackPanel rows{nullptr};
     muxm::Transform diaTransform{nullptr};
+    std::vector<std::pair<winrt::weak_ref<mux::UIElement>, mux::Visibility>> hidden;  // the logo etc.
+    bool placed = false;
 };
 static thread_local std::vector<ShortcutRow> t_shortcutRows;
 
-static std::vector<std::pair<std::wstring, std::wstring>> LoadShortcuts() {
-    std::wstring path = Engine_Dir() + L"\\shortcuts.txt";
+static std::wstring ShortcutsPath() { return Engine_Dir() + L"\\shortcuts.txt"; }
+
+static std::vector<Shortcut> LoadShortcuts() {
+    std::wstring path = ShortcutsPath();
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         std::ofstream out(path, std::ios::binary);
-        out << "# One shortcut per line: Name | address (up to 8). Open a new tab to see changes.\r\n"
+        out << "# Name | address | icon (icon is optional: an emoji, or an image address). Up to 8.\r\n"
                "Google | https://www.google.com\r\n"
                "YouTube | https://www.youtube.com\r\n"
                "GitHub | https://github.com\r\n"
                "Wikipedia | https://www.wikipedia.org\r\n";
     }
-    std::vector<std::pair<std::wstring, std::wstring>> list;
+    std::vector<Shortcut> list;
     std::ifstream in(path);
     std::string line;
     bool first = true;
@@ -8234,16 +8246,42 @@ static std::vector<std::pair<std::wstring, std::wstring>> LoadShortcuts() {
         if (first && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // (Notepad's byte order mark)
         first = false;
         std::wstring w(winrt::to_hstring(line));
-        auto trim = [](std::wstring v) {
-            size_t a = v.find_first_not_of(L" \t\r"), b = v.find_last_not_of(L" \t\r");
-            return a == std::wstring::npos ? std::wstring() : v.substr(a, b - a + 1);
-        };
-        size_t bar = w.find(L'|');
-        if (bar == std::wstring::npos || trim(w).rfind(L"#", 0) == 0) continue;
-        auto name = trim(w.substr(0, bar)), url = trim(w.substr(bar + 1));
-        if (!name.empty() && !url.empty()) list.push_back({name, url});
+        if (TrimSpaces(w).rfind(L"#", 0) == 0) continue;
+        std::vector<std::wstring> part;
+        for (size_t at = 0;;) {
+            size_t bar = w.find(L'|', at);
+            part.push_back(TrimSpaces(w.substr(at, bar == std::wstring::npos ? std::wstring::npos : bar - at)));
+            if (bar == std::wstring::npos) break;
+            at = bar + 1;
+        }
+        if (part.size() < 2 || part[0].empty() || part[1].empty()) continue;
+        list.push_back({part[0], part[1], part.size() > 2 ? part[2] : L""});
     }
     return list;
+}
+
+static void SaveShortcuts(const std::vector<Shortcut>& list) {
+    auto clean = [](std::wstring s) {
+        for (auto& c : s)
+            if (c == L'|' || c == L'\r' || c == L'\n') c = L' ';
+        return s;
+    };
+    std::ofstream out(ShortcutsPath(), std::ios::binary);
+    out << "# Name | address | icon (icon is optional: an emoji, or an image address). Up to 8.\r\n";
+    for (auto& s : list)
+        out << winrt::to_string(clean(s.name)) << " | " << winrt::to_string(clean(s.url)) << " | "
+            << winrt::to_string(clean(s.icon)) << "\r\n";
+}
+
+static void RefillShortcuts();
+static void QueueRefill() {
+    if (auto q = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread())
+        q.TryEnqueue([] {
+            try {
+                RefillShortcuts();
+            } catch (...) {
+            }
+        });
 }
 
 // Opens the address in this tab, by typing it into this page's own box.
@@ -8261,29 +8299,126 @@ static void OpenShortcut(const winrt::weak_ref<mux::FrameworkElement>& weakBox, 
     }
 }
 
-static muxc::Button ShortcutButton(const std::wstring& name, const std::wstring& url,
-                                   const winrt::weak_ref<mux::FrameworkElement>& box) {
-    muxc::TextBlock letter;
-    letter.Text(winrt::hstring(name.substr(0, IS_HIGH_SURROGATE(name[0]) ? 2 : 1)));
-    letter.FontSize(20);
-    letter.HorizontalAlignment(mux::HorizontalAlignment::Center);
-    letter.VerticalAlignment(mux::VerticalAlignment::Center);
+// Add (index -1) or edit a shortcut, in a small flyout by the tile.
+static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
+    auto list = LoadShortcuts();
+    Shortcut cur;
+    if (index >= 0 && (size_t)index < list.size()) cur = list[index];
+    else index = -1;
 
+    muxc::Flyout flyout;
+    auto weak = winrt::make_weak(flyout);
+    muxc::StackPanel root;
+    root.Spacing(8);
+    root.Width(280);
+    auto field = [&](const wchar_t* label, const std::wstring& value, const wchar_t* hint) {
+        muxc::TextBox tb;
+        tb.Header(winrt::box_value(label));
+        tb.Text(value);
+        tb.PlaceholderText(hint);
+        root.Children().Append(tb);
+        return tb;
+    };
+    auto nameBox = field(L"Name", cur.name, L"Google");
+    auto urlBox = field(L"Address", cur.url, L"https://www.google.com");
+    auto iconBox = field(L"Icon (emoji or image address, optional)", cur.icon, L"G or https://.../icon.png");
+
+    muxc::StackPanel buttons;
+    buttons.Orientation(muxc::Orientation::Horizontal);
+    buttons.Spacing(8);
+    buttons.HorizontalAlignment(mux::HorizontalAlignment::Right);
+    muxc::Button cancel;
+    cancel.Content(winrt::box_value(L"Cancel"));
+    cancel.Click([weak](auto&&, auto&&) {
+        if (auto f = weak.get()) f.Hide();
+    });
+    muxc::Button save;
+    save.Content(winrt::box_value(L"Save"));
+    if (auto style = Resource(L"AccentButtonStyle").try_as<mux::Style>()) save.Style(style);
+    save.Click([weak, index, nameBox, urlBox, iconBox](auto&&, auto&&) {
+        std::wstring name = TrimSpaces(std::wstring(nameBox.Text()));
+        std::wstring url = TrimSpaces(std::wstring(urlBox.Text()));
+        std::wstring icon = TrimSpaces(std::wstring(iconBox.Text()));
+        if (url.empty()) return;
+        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+        if (name.empty()) name = url;
+        auto items = LoadShortcuts();
+        Shortcut s{name, url, icon};
+        if (index >= 0 && (size_t)index < items.size()) items[index] = s;
+        else if (items.size() < kShortcutMax) items.push_back(s);
+        SaveShortcuts(items);
+        if (auto f = weak.get()) f.Hide();
+        QueueRefill();
+    });
+    buttons.Children().Append(cancel);
+    buttons.Children().Append(save);
+    root.Children().Append(buttons);
+    flyout.Content(root);
+    muxc::Primitives::FlyoutShowOptions opts;
+    opts.Placement(muxc::Primitives::FlyoutPlacementMode::Bottom);
+    flyout.ShowAt(anchor, opts);
+}
+
+// The tile's picture: an image when the icon is an address, else its text (an emoji), else the name's first letter.
+static mux::UIElement ShortcutIcon(const Shortcut& s) {
+    std::wstring ic = s.icon;
+    bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
+    bool file = ic.size() > 2 && ic[1] == L':';
+    if (web || file) {
+        try {
+            std::wstring uri = ic;
+            if (file) {
+                for (auto& c : uri)
+                    if (c == L'\\') c = L'/';
+                uri = L"file:///" + uri;
+            }
+            muxm::Imaging::BitmapImage bmp;
+            bmp.UriSource(wf::Uri(uri));
+            muxc::Image img;
+            img.Width(32);
+            img.Height(32);
+            img.Stretch(muxm::Stretch::Uniform);
+            img.Source(bmp);
+            return img;
+        } catch (...) {
+        }
+        ic.clear();
+    }
+    if (ic.empty() && !s.name.empty()) ic = s.name.substr(0, IS_HIGH_SURROGATE(s.name[0]) && s.name.size() > 1 ? 2 : 1);
+    muxc::TextBlock text;
+    text.Text(winrt::hstring(ic));
+    text.FontSize(22);
+    text.FontFamily(muxm::FontFamily(L"Segoe UI Emoji, Segoe UI"));
+    text.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    text.VerticalAlignment(mux::VerticalAlignment::Center);
+    return text;
+}
+
+// One tile: an icon over its name. index -1 is the "+" tile.
+static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::weak_ref<mux::FrameworkElement>& box) {
     muxc::Border tile;
-    tile.Width(52);
-    tile.Height(52);
-    tile.CornerRadius({16, 16, 16, 16});
+    tile.Width(56);
+    tile.Height(56);
+    tile.CornerRadius({18, 18, 18, 18});
     tile.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
     tile.BorderBrush(muxm::SolidColorBrush(Rgba(0xff, 0xff, 0xff, 0x30)));
     tile.BorderThickness({1, 1, 1, 1});
     tile.HorizontalAlignment(mux::HorizontalAlignment::Center);
-    tile.Child(letter);
+    if (index < 0) {
+        muxc::TextBlock plus;
+        plus.Text(L"+");
+        plus.FontSize(26);
+        plus.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        plus.VerticalAlignment(mux::VerticalAlignment::Center);
+        tile.Child(plus);
+    } else tile.Child(ShortcutIcon(s));
 
     muxc::TextBlock label;
-    label.Text(name);
+    label.Text(index < 0 ? winrt::hstring(L"Add") : winrt::hstring(s.name));
     label.FontSize(12);
     label.HorizontalAlignment(mux::HorizontalAlignment::Center);
     label.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+    label.MaxWidth(kShortcutWidth - 8);
 
     muxc::StackPanel stack;
     stack.Spacing(6);
@@ -8297,11 +8432,59 @@ static muxc::Button ShortcutButton(const std::wstring& name, const std::wstring&
     button.BorderThickness({0, 0, 0, 0});
     button.Background(muxm::SolidColorBrush(Rgba(0, 0, 0, 0)));
     button.Content(stack);
-    button.Click([box, url](auto&&, auto&&) { OpenShortcut(box, url); });
+    auto weakButton = winrt::make_weak(button);
+    if (index < 0) {
+        button.Click([weakButton](auto&&, auto&&) {
+            if (auto b = weakButton.get()) ShowShortcutEditor(b, -1);
+        });
+    } else {
+        std::wstring url = s.url;
+        button.Click([box, url](auto&&, auto&&) { OpenShortcut(box, url); });
+        muxc::MenuFlyout menu;
+        muxc::MenuFlyoutItem edit, remove;
+        edit.Text(L"Edit");
+        remove.Text(L"Remove");
+        edit.Click([weakButton, index](auto&&, auto&&) {
+            if (auto b = weakButton.get()) ShowShortcutEditor(b, index);
+        });
+        remove.Click([index](auto&&, auto&&) {
+            auto items = LoadShortcuts();
+            if (index >= 0 && (size_t)index < items.size()) items.erase(items.begin() + index);
+            SaveShortcuts(items);
+            QueueRefill();
+        });
+        menu.Items().Append(edit);
+        menu.Items().Append(remove);
+        button.ContextFlyout(menu);
+    }
     return button;
 }
 
+static void FillShortcutRow(ShortcutRow& r) {
+    r.rows.Children().Clear();
+    auto list = LoadShortcuts();
+    size_t total = list.size() + (list.size() < kShortcutMax ? 1 : 0);
+    for (size_t i = 0; i < total; i += kShortcutPerRow) {
+        muxc::StackPanel line;
+        line.Orientation(muxc::Orientation::Horizontal);
+        line.Spacing(kShortcutSpacing);
+        for (size_t j = i; j < total && j < i + kShortcutPerRow; j++)
+            line.Children().Append(j < list.size() ? ShortcutButton((int)j, list[j], r.box)
+                                                   : ShortcutButton(-1, Shortcut{}, r.box));
+        r.rows.Children().Append(line);
+    }
+    double n = (double)(std::min)(total, kShortcutPerRow);
+    r.rows.Width(n * kShortcutWidth + (std::max)(0.0, n - 1) * kShortcutSpacing);
+}
+
+static void RefillShortcuts() {
+    for (auto& r : t_shortcutRows) FillShortcutRow(r);
+}
+
 static void RemoveShortcutRow(ShortcutRow& r) {
+    for (auto& [w, v] : r.hidden)
+        if (auto e = w.get()) e.Visibility(v);
+    r.hidden.clear();
     if (auto box = r.box.get()) box.RenderTransform(r.diaTransform);
     if (auto page = r.page.get()) {
         uint32_t at;
@@ -8309,69 +8492,100 @@ static void RemoveShortcutRow(ShortcutRow& r) {
     }
 }
 
-static void UpdateNewTabShortcuts() {
+// discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
+static void UpdateNewTabShortcuts(bool discover) {
     if (!Engine_TweakOn(L"newTabShortcuts")) {
         for (auto& r : t_shortcutRows) RemoveShortcutRow(r);
         t_shortcutRows.clear();
         return;
     }
-    for (auto h : FindNodes(L"VariantHost")) {
-        auto host = Obj<mux::FrameworkElement>(h);
-        if (!host || !ShownOnScreen(host)) continue;
-        auto box = FindByName(host, L"CommandBarContainerRoot");
-        if (!box) continue;
-        bool have = false;
-        for (auto& r : t_shortcutRows)
-            if (r.box.get() == box) have = true;
-        if (have) continue;
-        auto page = muxm::VisualTreeHelper::GetParent(box).try_as<muxc::Panel>();
-        if (!page) continue;
+    if (discover)
+        for (auto h : FindNodes(L"VariantHost")) {
+            auto host = Obj<mux::FrameworkElement>(h);
+            if (!host || !ShownOnScreen(host)) continue;
+            auto box = FindByName(host, L"CommandBarContainerRoot");
+            if (!box) continue;
+            bool have = false;
+            for (auto& r : t_shortcutRows)
+                if (r.box.get() == box) have = true;
+            if (have) continue;
+            auto page = muxm::VisualTreeHelper::GetParent(box).try_as<muxc::Panel>();
+            if (!page) continue;
 
-        ShortcutRow r;
-        r.box = winrt::make_weak(box);
-        r.page = winrt::make_weak(page);
-        r.row = muxc::StackPanel();
-        r.row.Orientation(muxc::Orientation::Horizontal);
-        r.row.Spacing(4);
-        for (auto& [name, url] : LoadShortcuts()) r.row.Children().Append(ShortcutButton(name, url, r.box));
-        r.layer = muxc::Canvas();
-        r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
-        r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
-        r.layer.Children().Append(r.row);
-        if (auto grid = page.try_as<muxc::Grid>()) {
-            muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
-            muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
+            ShortcutRow r;
+            r.box = winrt::make_weak(box);
+            r.page = winrt::make_weak(page);
+            r.rows = muxc::StackPanel();
+            r.rows.Spacing(4);
+            r.rows.Opacity(0);  // shown once it has its place
+            FillShortcutRow(r);
+            r.layer = muxc::Canvas();
+            r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
+            r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
+            r.layer.Children().Append(r.rows);
+            if (auto grid = page.try_as<muxc::Grid>()) {
+                muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
+                muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
+            }
+            // Moved before the next frame is drawn (this runs from the Rendering event), so it never flashes.
+            r.diaTransform = box.RenderTransform();
+            muxm::TranslateTransform up;
+            up.Y(-kShortcutLift);
+            box.RenderTransform(up);
+            page.Children().Append(r.layer);
+            t_shortcutRows.push_back(r);
+            Log("shortcuts: added to a New Tab page");
         }
-        r.diaTransform = box.RenderTransform();
-        muxm::TranslateTransform up;
-        up.Y(-kShortcutLift);
-        box.RenderTransform(up);
-        page.Children().Append(r.layer);
-        t_shortcutRows.push_back(r);
-        Log("shortcuts: added to a New Tab page");
-    }
-    // Keep each row centered under its box, and out of the way of suggestions while typing.
+    bool hideLogo = Engine_TweakOn(L"newTabHideLogo");
     for (auto& r : t_shortcutRows) {
         auto box = r.box.get();
-        if (!box || !r.page.get() || !ShownOnScreen(r.layer) || box.ActualWidth() < 1) continue;
-        bool typing = false;
-        if (auto query = FindByName(box, L"QueryTextBox").try_as<muxc::RichEditBox>()) {
-            winrt::hstring raw;
-            query.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
-            for (wchar_t c : std::wstring_view(raw))
-                if (!iswspace(c)) typing = true;
+        auto page = r.page.get();
+        if (!box || !page) continue;
+        // The page's other pieces (Dia's logo): hidden while "Hide Dia logo" is on, put back when it's off.
+        if (hideLogo) {
+            for (auto const& c : page.Children()) {
+                if (c == box || c == r.layer || c.Visibility() != mux::Visibility::Visible) continue;
+                r.hidden.push_back({winrt::make_weak(c), c.Visibility()});
+                c.Visibility(mux::Visibility::Collapsed);
+            }
+        } else if (!r.hidden.empty()) {
+            for (auto& [w, v] : r.hidden)
+                if (auto e = w.get()) e.Visibility(v);
+            r.hidden.clear();
         }
-        r.row.Opacity(typing ? 0 : 1);
-        r.row.IsHitTestVisible(!typing);
+        if (box.ActualWidth() < 1) continue;
+        // Out of the way while there is text in the box (its suggestions would cover the shortcuts).
+        // Dia's clear button shows exactly then; the text itself is never touched.
+        auto clear = FindByName(box, L"QueryClearButton");
+        bool typing = clear && clear.Visibility() == mux::Visibility::Visible;
+        r.rows.Opacity(typing ? 0 : 1);
+        r.rows.IsHitTestVisible(!typing);
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
-        double count = r.row.Children().Size();
-        double width = count * kShortcutWidth + (std::max)(0.0, count - 1) * r.row.Spacing();
-        muxc::Canvas::SetLeft(r.row, at.X + (box.ActualWidth() - width) / 2);
-        muxc::Canvas::SetTop(r.row, at.Y + box.ActualHeight() + kShortcutGap);
+        muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
+        muxc::Canvas::SetTop(r.rows, at.Y + box.ActualHeight() + kShortcutGap);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
                                         [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
                          t_shortcutRows.end());
+}
+
+// A New Tab page was just added: look for it on each frame for a while, before the frame is drawn.
+static thread_local winrt::event_token t_shortcutToken{};
+static thread_local int t_shortcutFrames = 0;
+static void ScheduleNewTabShortcuts() {
+    if (!Engine_TweakOn(L"newTabShortcuts")) return;
+    t_shortcutFrames = 90;
+    if (t_shortcutToken) return;
+    t_shortcutToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
+        try {
+            UpdateNewTabShortcuts(true);
+        } catch (...) {
+        }
+        if (--t_shortcutFrames <= 0) {
+            muxm::CompositionTarget::Rendering(t_shortcutToken);
+            t_shortcutToken = {};
+        }
+    });
 }
 
 static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -9582,7 +9796,7 @@ bool Ui_Tick() {
         stage = "startPages";
         StyleStartPages();
         stage = "shortcuts";
-        UpdateNewTabShortcuts();
+        UpdateNewTabShortcuts(tick % 10 == 0);
         stage = "hiddenToolbar";
         UpdateHiddenToolbar();
         stage = "commandBar";
