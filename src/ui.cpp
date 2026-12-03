@@ -8069,7 +8069,7 @@ static muxc::RichEditBox FocusedNewTabBox() {
     return nullptr;
 }
 
-static void OpenTextInNewTab(const std::wstring& text);
+static void OpenTextInNewTab(const std::wstring& text, bool sameTab = false);
 
 // Enter in the Ctrl+T bar: take what's typed (with Dia's autocomplete), close the bar, open a real new
 // tab, and submit the text in that tab's box. The current tab is never touched.
@@ -8088,14 +8088,17 @@ static void SubmitInNewTab() {
 }
 
 // Opens a real new tab and submits the text in its box (also used by Peek's "open as tab").
-static void OpenTextInNewTab(const std::wstring& text) {
+// sameTab: the caller has focused the open New Tab page's box, so no new tab is opened.
+static void OpenTextInNewTab(const std::wstring& text, bool sameTab) {
     t_pendingQuery = text;
     t_relayText = text;
     if (ArcWindowsOn()) LayoutArcWinSafe([](const ArcWinBar&) { return true; });  // the new address, now
-    g_arcPassCtrlT = true;
-    bool ctrlHeld = GetAsyncKeyState(VK_CONTROL) & 0x8000;
-    if (ctrlHeld) SendKeys({{'T', true}, {'T', false}});
-    else SendKeys({{VK_CONTROL, true}, {'T', true}, {'T', false}, {VK_CONTROL, false}});
+    if (!sameTab) {
+        g_arcPassCtrlT = true;
+        bool ctrlHeld = GetAsyncKeyState(VK_CONTROL) & 0x8000;
+        if (ctrlHeld) SendKeys({{'T', true}, {'T', false}});
+        else SendKeys({{VK_CONTROL, true}, {'T', true}, {'T', false}, {VK_CONTROL, false}});
+    }
     // Wait for the new tab's box to take focus, then fill it and press Enter.
     t_relayStep = Relay::WaitBox;
     t_relayDeadline = NowMs() + 3000;
@@ -8195,6 +8198,180 @@ void Ui_OpenInNewTab(const std::wstring& text) {
         if (!text.empty()) OpenTextInNewTab(text);
     } catch (...) {
     }
+}
+
+// ---------------------------------------------------------------- website shortcuts on New Tab
+// Dia's New Tab page stays: its box moves up a little and a row of website shortcuts sits under it.
+// The shortcuts come from shortcuts.txt next to the add-on, one "Name | address" per line.
+
+static const double kShortcutLift = 60, kShortcutGap = 20, kShortcutWidth = 76;
+static const size_t kShortcutMax = 8;
+
+struct ShortcutRow {
+    winrt::weak_ref<mux::FrameworkElement> box;  // Dia's CommandBarContainerRoot
+    winrt::weak_ref<muxc::Panel> page;           // its parent
+    muxc::Canvas layer{nullptr};                 // takes no room, so Dia's layout is unchanged
+    muxc::StackPanel row{nullptr};
+    muxm::Transform diaTransform{nullptr};
+};
+static thread_local std::vector<ShortcutRow> t_shortcutRows;
+
+static std::vector<std::pair<std::wstring, std::wstring>> LoadShortcuts() {
+    std::wstring path = Engine_Dir() + L"\\shortcuts.txt";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::ofstream out(path, std::ios::binary);
+        out << "# One shortcut per line: Name | address (up to 8). Open a new tab to see changes.\r\n"
+               "Google | https://www.google.com\r\n"
+               "YouTube | https://www.youtube.com\r\n"
+               "GitHub | https://github.com\r\n"
+               "Wikipedia | https://www.wikipedia.org\r\n";
+    }
+    std::vector<std::pair<std::wstring, std::wstring>> list;
+    std::ifstream in(path);
+    std::string line;
+    bool first = true;
+    while (list.size() < kShortcutMax && std::getline(in, line)) {
+        if (first && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // (Notepad's byte order mark)
+        first = false;
+        std::wstring w(winrt::to_hstring(line));
+        auto trim = [](std::wstring v) {
+            size_t a = v.find_first_not_of(L" \t\r"), b = v.find_last_not_of(L" \t\r");
+            return a == std::wstring::npos ? std::wstring() : v.substr(a, b - a + 1);
+        };
+        size_t bar = w.find(L'|');
+        if (bar == std::wstring::npos || trim(w).rfind(L"#", 0) == 0) continue;
+        auto name = trim(w.substr(0, bar)), url = trim(w.substr(bar + 1));
+        if (!name.empty() && !url.empty()) list.push_back({name, url});
+    }
+    return list;
+}
+
+// Opens the address in this tab, by typing it into this page's own box.
+static void OpenShortcut(const winrt::weak_ref<mux::FrameworkElement>& weakBox, const std::wstring& url) {
+    try {
+        if (NewTabRelayActive()) return;
+        auto box = weakBox.get();
+        if (!box) return;
+        auto query = FindByName(box, L"QueryTextBox").try_as<muxc::RichEditBox>();
+        if (!query) return Log("shortcuts: Dia's text box not found");
+        query.Focus(mux::FocusState::Programmatic);
+        OpenTextInNewTab(url, true);
+    } catch (...) {
+        Log("shortcuts: couldn't open the address");
+    }
+}
+
+static muxc::Button ShortcutButton(const std::wstring& name, const std::wstring& url,
+                                   const winrt::weak_ref<mux::FrameworkElement>& box) {
+    muxc::TextBlock letter;
+    letter.Text(winrt::hstring(name.substr(0, IS_HIGH_SURROGATE(name[0]) ? 2 : 1)));
+    letter.FontSize(20);
+    letter.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    letter.VerticalAlignment(mux::VerticalAlignment::Center);
+
+    muxc::Border tile;
+    tile.Width(52);
+    tile.Height(52);
+    tile.CornerRadius({16, 16, 16, 16});
+    tile.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
+    tile.BorderBrush(muxm::SolidColorBrush(Rgba(0xff, 0xff, 0xff, 0x30)));
+    tile.BorderThickness({1, 1, 1, 1});
+    tile.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    tile.Child(letter);
+
+    muxc::TextBlock label;
+    label.Text(name);
+    label.FontSize(12);
+    label.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    label.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+
+    muxc::StackPanel stack;
+    stack.Spacing(6);
+    stack.Children().Append(tile);
+    stack.Children().Append(label);
+
+    muxc::Button button;
+    button.Width(kShortcutWidth);
+    button.Padding({4, 6, 4, 6});
+    button.CornerRadius({12, 12, 12, 12});
+    button.BorderThickness({0, 0, 0, 0});
+    button.Background(muxm::SolidColorBrush(Rgba(0, 0, 0, 0)));
+    button.Content(stack);
+    button.Click([box, url](auto&&, auto&&) { OpenShortcut(box, url); });
+    return button;
+}
+
+static void RemoveShortcutRow(ShortcutRow& r) {
+    if (auto box = r.box.get()) box.RenderTransform(r.diaTransform);
+    if (auto page = r.page.get()) {
+        uint32_t at;
+        if (page.Children().IndexOf(r.layer, at)) page.Children().RemoveAt(at);
+    }
+}
+
+static void UpdateNewTabShortcuts() {
+    if (!Engine_TweakOn(L"newTabShortcuts")) {
+        for (auto& r : t_shortcutRows) RemoveShortcutRow(r);
+        t_shortcutRows.clear();
+        return;
+    }
+    for (auto h : FindNodes(L"VariantHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || !ShownOnScreen(host)) continue;
+        auto box = FindByName(host, L"CommandBarContainerRoot");
+        if (!box) continue;
+        bool have = false;
+        for (auto& r : t_shortcutRows)
+            if (r.box.get() == box) have = true;
+        if (have) continue;
+        auto page = muxm::VisualTreeHelper::GetParent(box).try_as<muxc::Panel>();
+        if (!page) continue;
+
+        ShortcutRow r;
+        r.box = winrt::make_weak(box);
+        r.page = winrt::make_weak(page);
+        r.row = muxc::StackPanel();
+        r.row.Orientation(muxc::Orientation::Horizontal);
+        r.row.Spacing(4);
+        for (auto& [name, url] : LoadShortcuts()) r.row.Children().Append(ShortcutButton(name, url, r.box));
+        r.layer = muxc::Canvas();
+        r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
+        r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
+        r.layer.Children().Append(r.row);
+        if (auto grid = page.try_as<muxc::Grid>()) {
+            muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
+            muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
+        }
+        r.diaTransform = box.RenderTransform();
+        muxm::TranslateTransform up;
+        up.Y(-kShortcutLift);
+        box.RenderTransform(up);
+        page.Children().Append(r.layer);
+        t_shortcutRows.push_back(r);
+        Log("shortcuts: added to a New Tab page");
+    }
+    // Keep each row centered under its box, and out of the way of suggestions while typing.
+    for (auto& r : t_shortcutRows) {
+        auto box = r.box.get();
+        if (!box || !r.page.get() || !ShownOnScreen(r.layer) || box.ActualWidth() < 1) continue;
+        bool typing = false;
+        if (auto query = FindByName(box, L"QueryTextBox").try_as<muxc::RichEditBox>()) {
+            winrt::hstring raw;
+            query.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
+            for (wchar_t c : std::wstring_view(raw))
+                if (!iswspace(c)) typing = true;
+        }
+        r.row.Opacity(typing ? 0 : 1);
+        r.row.IsHitTestVisible(!typing);
+        auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
+        double count = r.row.Children().Size();
+        double width = count * kShortcutWidth + (std::max)(0.0, count - 1) * r.row.Spacing();
+        muxc::Canvas::SetLeft(r.row, at.X + (box.ActualWidth() - width) / 2);
+        muxc::Canvas::SetTop(r.row, at.Y + box.ActualHeight() + kShortcutGap);
+    }
+    t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
+                                        [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
+                         t_shortcutRows.end());
 }
 
 static LRESULT CALLBACK ArcMsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -9404,6 +9581,8 @@ bool Ui_Tick() {
         UpdateArcWindows();
         stage = "startPages";
         StyleStartPages();
+        stage = "shortcuts";
+        UpdateNewTabShortcuts();
         stage = "hiddenToolbar";
         UpdateHiddenToolbar();
         stage = "commandBar";
