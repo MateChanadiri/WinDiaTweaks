@@ -8545,6 +8545,11 @@ static void UpdateNewTabShortcuts(bool discover) {
         if (hideLogo) {
             for (auto const& c : page.Children()) {
                 if (c == box || c == r.layer || c.Visibility() != mux::Visibility::Visible) continue;
+                // Only small pieces (the logo). A piece nearly as big as the page is the animated
+                // background: it stays. Not yet laid out (size 0): looked at again on the next pass.
+                auto fe = c.try_as<mux::FrameworkElement>();
+                if (!fe || fe.ActualWidth() < 1 || fe.ActualHeight() < 1) continue;
+                if (fe.ActualWidth() >= 0.8 * page.ActualWidth() && fe.ActualHeight() >= 0.8 * page.ActualHeight()) continue;
                 r.hidden.push_back({winrt::make_weak(c), c.Visibility()});
                 c.Visibility(mux::Visibility::Collapsed);
             }
