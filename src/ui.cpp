@@ -8208,7 +8208,7 @@ void Ui_OpenInNewTab(const std::wstring& text) {
 // They are kept in shortcuts.txt next to the add-on, one "Name | address | icon" per line (icon optional:
 // an emoji or text, or an image address). Right-click a shortcut to edit or remove it; "+" adds one.
 
-static const double kShortcutLift = 60, kShortcutGap = 20, kShortcutWidth = 84, kShortcutSpacing = 8;
+static const double kShortcutLift = 140, kShortcutDrop = 80, kShortcutGap = 20, kShortcutWidth = 84, kShortcutSpacing = 8;
 static const size_t kShortcutMax = 8, kShortcutPerRow = 4;
 
 struct Shortcut {
@@ -8220,6 +8220,8 @@ struct ShortcutRow {
     winrt::weak_ref<muxc::Panel> page;           // its parent
     muxc::Canvas layer{nullptr};                 // takes no room, so Dia's layout is unchanged
     muxc::StackPanel rows{nullptr};
+    muxc::StackPanel tools{nullptr};             // private window, downloads, history, menu: right of the box
+    double restH = 0;                            // the box's height with no suggestions
     muxm::Transform diaTransform{nullptr};
     std::vector<std::pair<winrt::weak_ref<mux::UIElement>, mux::Visibility>> hidden;  // the logo etc.
     bool placed = false;
@@ -8475,8 +8477,35 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
     return button;
 }
 
-// A small round button that sends one of Dia's own keyboard shortcuts.
-static muxc::Button QuickButton(const wchar_t* glyph, const wchar_t* tip, WORD key, bool shift) {
+// Opens Dia's own menu (the one under the logo at the top left) by pressing that button for you.
+// It still opens at the logo.
+static void OpenDiaMenu(const winrt::weak_ref<mux::FrameworkElement>& weakBox) {
+    try {
+        auto box = weakBox.get();
+        if (!box) return;
+        namespace ap = winrt::Microsoft::UI::Xaml::Automation;
+        for (auto h : FindNodes(L"AppMenuButton")) {
+            auto logo = Obj<mux::FrameworkElement>(h);
+            if (!logo || logo.XamlRoot() != box.XamlRoot()) continue;
+            auto peer = ap::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(logo);
+            if (!peer) continue;
+            if (auto inv = peer.GetPattern(ap::Peers::PatternInterface::Invoke).try_as<ap::Provider::IInvokeProvider>()) {
+                inv.Invoke();
+                return;
+            }
+            if (auto ex = peer.GetPattern(ap::Peers::PatternInterface::ExpandCollapse).try_as<ap::Provider::IExpandCollapseProvider>()) {
+                ex.Expand();
+                return;
+            }
+        }
+        Log("shortcuts: Dia's menu button not found");
+    } catch (...) {
+        Log("shortcuts: couldn't open Dia's menu");
+    }
+}
+
+// A small round button.
+static muxc::Button QuickButton(const wchar_t* glyph, const wchar_t* tip, std::function<void()> action) {
     muxc::FontIcon icon;
     icon.Glyph(glyph);
     icon.FontSize(15);
@@ -8491,29 +8520,22 @@ static muxc::Button QuickButton(const wchar_t* glyph, const wchar_t* tip, WORD k
     b.Content(icon);
     muxc::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring(tip)));
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, tip);
-    b.Click([key, shift](auto&&, auto&&) {
+    b.Click([action](auto&&, auto&&) {
         try {
-            if (shift) SendKeys({{VK_CONTROL, true}, {VK_SHIFT, true}, {key, true}, {key, false}, {VK_SHIFT, false}, {VK_CONTROL, false}});
-            else SendKeys({{VK_CONTROL, true}, {key, true}, {key, false}, {VK_CONTROL, false}});
+            action();
         } catch (...) {
         }
     });
     return b;
 }
 
+static void SendCtrl(WORD key, bool shift) {
+    if (shift) SendKeys({{VK_CONTROL, true}, {VK_SHIFT, true}, {key, true}, {key, false}, {VK_SHIFT, false}, {VK_CONTROL, false}});
+    else SendKeys({{VK_CONTROL, true}, {key, true}, {key, false}, {VK_CONTROL, false}});
+}
+
 static void FillShortcutRow(ShortcutRow& r) {
     r.rows.Children().Clear();
-    {
-        muxc::StackPanel tools;
-        tools.Orientation(muxc::Orientation::Horizontal);
-        tools.Spacing(10);
-        tools.HorizontalAlignment(mux::HorizontalAlignment::Center);
-        tools.Margin({0, 0, 0, 10});
-        tools.Children().Append(QuickButton(L"\uE7B3", L"New private window", 'N', true));
-        tools.Children().Append(QuickButton(L"\uE896", L"Downloads", 'J', false));
-        tools.Children().Append(QuickButton(L"\uE81C", L"History", 'H', false));
-        r.rows.Children().Append(tools);
-    }
     auto list = LoadShortcuts();
     size_t total = list.size() + (list.size() < kShortcutMax ? 1 : 0);
     for (size_t i = 0; i < total; i += kShortcutPerRow) {
@@ -8571,10 +8593,19 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.rows.Spacing(4);
             r.rows.Opacity(0);  // shown once it has its place
             FillShortcutRow(r);
+            r.tools = muxc::StackPanel();
+            r.tools.Orientation(muxc::Orientation::Horizontal);
+            r.tools.Spacing(8);
+            r.tools.Opacity(0);
+            r.tools.Children().Append(QuickButton(L"\uE7B3", L"New private window", [] { SendCtrl('N', true); }));
+            r.tools.Children().Append(QuickButton(L"\uE81C", L"History", [] { SendCtrl('H', false); }));
+            r.tools.Children().Append(QuickButton(L"\uE896", L"Downloads", [] { SendCtrl('J', false); }));
+            r.tools.Children().Append(QuickButton(L"\uE712", L"Dia menu", [wb = r.box] { OpenDiaMenu(wb); }));
             r.layer = muxc::Canvas();
             r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
             r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
             r.layer.Children().Append(r.rows);
+            r.layer.Children().Append(r.tools);
             if (auto grid = page.try_as<muxc::Grid>()) {
                 muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
                 muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
@@ -8613,8 +8644,17 @@ static void UpdateNewTabShortcuts(bool discover) {
         if (box.ActualWidth() < 1) continue;
         r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
+        // The shortcuts stay where they are while suggestions grow the box downward over the space the
+        // lifted box left free; the buttons sit to the right of the box, level with its first line.
+        double h = box.ActualHeight();
+        if (r.restH <= 0 || h < r.restH - 0.5) r.restH = h;
         muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
-        muxc::Canvas::SetTop(r.rows, at.Y + box.ActualHeight() + kShortcutGap);
+        muxc::Canvas::SetTop(r.rows, at.Y + r.restH + kShortcutDrop + kShortcutGap);
+        double toolsW = r.tools.ActualWidth() > 0 ? r.tools.ActualWidth() : 176;
+        double left = (std::min)(at.X + box.ActualWidth() + 12, page.ActualWidth() - toolsW - 8);
+        muxc::Canvas::SetLeft(r.tools, left);
+        muxc::Canvas::SetTop(r.tools, at.Y + (std::min)(r.restH, 48.0) / 2 - 18);
+        r.tools.Opacity(1);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
                                         [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
