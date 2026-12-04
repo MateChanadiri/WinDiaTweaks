@@ -8359,32 +8359,12 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
     flyout.ShowAt(anchor, opts);
 }
 
-// The tile's picture: an image when the icon is an address, else its text (an emoji), else the name's first letter.
-static mux::UIElement ShortcutIcon(const Shortcut& s) {
+// The tile's text icon: its emoji or text, else the name's first letter.
+static mux::UIElement ShortcutText(const Shortcut& s) {
     std::wstring ic = s.icon;
     bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
     bool file = ic.size() > 2 && ic[1] == L':';
-    if (web || file) {
-        try {
-            std::wstring uri = ic;
-            if (file) {
-                for (auto& c : uri)
-                    if (c == L'\\') c = L'/';
-                uri = L"file:///" + uri;
-            }
-            muxm::Imaging::BitmapImage bmp;
-            bmp.UriSource(wf::Uri(uri));
-            muxc::Image img;
-            img.Width(32);
-            img.Height(32);
-            img.Stretch(muxm::Stretch::Uniform);
-            img.Source(bmp);
-            return img;
-        } catch (...) {
-        }
-        ic.clear();
-    }
-    if (ic.empty() && !s.name.empty()) ic = s.name.substr(0, IS_HIGH_SURROGATE(s.name[0]) && s.name.size() > 1 ? 2 : 1);
+    if (web || file || ic.empty()) ic = s.name.empty() ? L"?" : s.name.substr(0, IS_HIGH_SURROGATE(s.name[0]) && s.name.size() > 1 ? 2 : 1);
     muxc::TextBlock text;
     text.Text(winrt::hstring(ic));
     text.FontSize(22);
@@ -8392,6 +8372,38 @@ static mux::UIElement ShortcutIcon(const Shortcut& s) {
     text.HorizontalAlignment(mux::HorizontalAlignment::Center);
     text.VerticalAlignment(mux::VerticalAlignment::Center);
     return text;
+}
+
+// An image icon fills the whole rounded tile (as its background). The tile shows the letter until the
+// image has loaded, so nothing flashes black; a failed image leaves the letter.
+static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic) {
+    bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
+    bool file = ic.size() > 2 && ic[1] == L':';
+    if (!web && !file) return;
+    try {
+        std::wstring uri = ic;
+        if (file) {
+            for (auto& c : uri)
+                if (c == L'\\') c = L'/';
+            uri = L"file:///" + uri;
+        }
+        muxm::Imaging::BitmapImage bmp;
+        bmp.UriSource(wf::Uri(uri));
+        muxm::ImageBrush brush;
+        brush.Stretch(muxm::Stretch::UniformToFill);
+        brush.ImageSource(bmp);
+        tile.Tag(brush);  // keeps it alive until it has loaded
+        auto weakTile = winrt::make_weak(tile);
+        auto weakBrush = winrt::make_weak(brush);
+        brush.ImageOpened([weakTile, weakBrush](auto&&, auto&&) {
+            auto t = weakTile.get();
+            auto b = weakBrush.get();
+            if (!t || !b) return;
+            t.Background(b);
+            t.Child(nullptr);
+        });
+    } catch (...) {
+    }
 }
 
 // One tile: an icon over its name. index -1 is the "+" tile.
@@ -8411,7 +8423,10 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
         plus.HorizontalAlignment(mux::HorizontalAlignment::Center);
         plus.VerticalAlignment(mux::VerticalAlignment::Center);
         tile.Child(plus);
-    } else tile.Child(ShortcutIcon(s));
+    } else {
+        tile.Child(ShortcutText(s));
+        ApplyShortcutImage(tile, s.icon);
+    }
 
     muxc::TextBlock label;
     label.Text(index < 0 ? winrt::hstring(L"Add") : winrt::hstring(s.name));
@@ -8460,8 +8475,45 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
     return button;
 }
 
+// A small round button that sends one of Dia's own keyboard shortcuts.
+static muxc::Button QuickButton(const wchar_t* glyph, const wchar_t* tip, WORD key, bool shift) {
+    muxc::FontIcon icon;
+    icon.Glyph(glyph);
+    icon.FontSize(15);
+    muxc::Button b;
+    b.Width(36);
+    b.Height(36);
+    b.Padding({0, 0, 0, 0});
+    b.CornerRadius({18, 18, 18, 18});
+    b.BorderBrush(muxm::SolidColorBrush(Rgba(0xff, 0xff, 0xff, 0x30)));
+    b.BorderThickness({1, 1, 1, 1});
+    b.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
+    b.Content(icon);
+    muxc::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring(tip)));
+    winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, tip);
+    b.Click([key, shift](auto&&, auto&&) {
+        try {
+            if (shift) SendKeys({{VK_CONTROL, true}, {VK_SHIFT, true}, {key, true}, {key, false}, {VK_SHIFT, false}, {VK_CONTROL, false}});
+            else SendKeys({{VK_CONTROL, true}, {key, true}, {key, false}, {VK_CONTROL, false}});
+        } catch (...) {
+        }
+    });
+    return b;
+}
+
 static void FillShortcutRow(ShortcutRow& r) {
     r.rows.Children().Clear();
+    {
+        muxc::StackPanel tools;
+        tools.Orientation(muxc::Orientation::Horizontal);
+        tools.Spacing(10);
+        tools.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        tools.Margin({0, 0, 0, 10});
+        tools.Children().Append(QuickButton(L"\uE7B3", L"New private window", 'N', true));
+        tools.Children().Append(QuickButton(L"\uE896", L"Downloads", 'J', false));
+        tools.Children().Append(QuickButton(L"\uE81C", L"History", 'H', false));
+        r.rows.Children().Append(tools);
+    }
     auto list = LoadShortcuts();
     size_t total = list.size() + (list.size() < kShortcutMax ? 1 : 0);
     for (size_t i = 0; i < total; i += kShortcutPerRow) {
@@ -8559,12 +8611,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.hidden.clear();
         }
         if (box.ActualWidth() < 1) continue;
-        // Out of the way while there is text in the box (its suggestions would cover the shortcuts).
-        // Dia's clear button shows exactly then; the text itself is never touched.
-        auto clear = FindByName(box, L"QueryClearButton");
-        bool typing = clear && clear.Visibility() == mux::Visibility::Visible;
-        r.rows.Opacity(typing ? 0 : 1);
-        r.rows.IsHitTestVisible(!typing);
+        r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
         muxc::Canvas::SetTop(r.rows, at.Y + box.ActualHeight() + kShortcutGap);
