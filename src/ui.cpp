@@ -35,6 +35,8 @@
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <commdlg.h>
+#pragma comment(lib, "comdlg32.lib")
 #include <winrt/Windows.Web.Http.h>
 #include <winrt/Windows.Web.Http.Headers.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -8227,6 +8229,7 @@ struct ShortcutRow {
     muxm::Transform diaTransform{nullptr};
     std::vector<std::pair<winrt::weak_ref<mux::UIElement>, mux::Visibility>> hidden;  // the logo etc.
     bool placed = false;
+    bool dumped = false;
 };
 static thread_local std::vector<ShortcutRow> t_shortcutRows;
 
@@ -8305,6 +8308,23 @@ static void OpenShortcut(const winrt::weak_ref<mux::FrameworkElement>& weakBox, 
     }
 }
 
+// A file dialog for the icon: the picture is copied into an icons folder next to shortcuts.txt.
+static std::wstring PickImageFile() {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetForegroundWindow();
+    ofn.lpstrFilter = L"Pictures\0*.png;*.jpg;*.jpeg;*.webp;*.ico;*.bmp;*.gif\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return L"";
+    std::wstring from(file), dir = Engine_Dir() + L"\\icons";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring to = dir + L"\\" + from.substr(from.find_last_of(L"\\/") + 1);
+    return CopyFileW(from.c_str(), to.c_str(), FALSE) ? to : from;
+}
+
 // Add (index -1) or edit a shortcut, in a small flyout by the tile.
 static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
     auto list = LoadShortcuts();
@@ -8328,6 +8348,21 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
     auto nameBox = field(L"Name", cur.name, L"Google");
     auto urlBox = field(L"Address", cur.url, L"https://www.google.com");
     auto iconBox = field(L"Icon (emoji or image address, optional)", cur.icon, L"G or https://.../icon.png");
+
+    // The file dialog takes focus from the flyout; it must not close while the dialog is open.
+    auto picking = std::make_shared<bool>(false);
+    flyout.Closing([picking](auto&&, muxc::Primitives::FlyoutBaseClosingEventArgs const& a) {
+        if (*picking) a.Cancel(true);
+    });
+    muxc::Button choose;
+    choose.Content(winrt::box_value(L"Choose picture file..."));
+    choose.Click([picking, iconBox](auto&&, auto&&) {
+        *picking = true;
+        std::wstring chosen = PickImageFile();
+        *picking = false;
+        if (!chosen.empty()) iconBox.Text(winrt::hstring(chosen));
+    });
+    root.Children().Append(choose);
 
     muxc::StackPanel buttons;
     buttons.Orientation(muxc::Orientation::Horizontal);
@@ -8393,18 +8428,14 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
         muxm::ImageBrush brush;
         brush.Stretch(muxm::Stretch::UniformToFill);
         brush.ImageSource(bmp);
-        tile.Tag(brush);  // keeps it alive until it has loaded
+        tile.Background(brush);  // attached at once: a brush that isn't on screen may never load its image
         auto weakTile = winrt::make_weak(tile);
-        auto weakBrush = winrt::make_weak(brush);
-        brush.ImageFailed([](auto&&, mux::ExceptionRoutedEventArgs const& e) {
-            Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
+        bmp.ImageOpened([weakTile](auto&&, auto&&) {
+            if (auto t = weakTile.get()) t.Child(nullptr);  // the letter shown until now
+            Log("shortcuts: icon shown");
         });
-        brush.ImageOpened([weakTile, weakBrush](auto&&, auto&&) {
-            auto t = weakTile.get();
-            auto b = weakBrush.get();
-            if (!t || !b) return;
-            t.Background(b);
-            t.Child(nullptr);
+        bmp.ImageFailed([](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+            Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
         });
         // The bytes are read on a worker thread; the picture is set on this one.
         std::thread([queue, bmp, ic, web] {
@@ -8688,6 +8719,25 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.hidden.clear();
         }
         if (box.ActualWidth() < 1) continue;
+        if (!r.dumped && hideLogo) {  // (for finding the logo: tap.log lists the page's pieces once)
+            r.dumped = true;
+            std::function<void(mux::DependencyObject, int)> walk = [&](mux::DependencyObject d, int depth) {
+                int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+                for (int i = 0; i < n; i++) {
+                    auto c = muxm::VisualTreeHelper::GetChild(d, i);
+                    auto fe = c.try_as<mux::FrameworkElement>();
+                    if (!fe) continue;
+                    if (fe == box || fe == r.layer) continue;
+                    std::ostringstream o;
+                    DescribeElement(o, fe, depth);
+                    std::string line = o.str();
+                    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                    Log("shortcuts: page %s", line.substr(0, 600).c_str());
+                    if (depth < 4) walk(c, depth + 1);
+                }
+            };
+            walk(page, 0);
+        }
         r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         // The shortcuts stay where they are while suggestions grow the box downward over the space the
