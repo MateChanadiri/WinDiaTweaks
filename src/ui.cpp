@@ -7178,7 +7178,7 @@ void Ui_ElementAdded(const std::wstring& name) {
         if (n++ < 40) Log("arc: %s added (%.0f)", N(name).c_str(), NowMs());
         ScheduleArcAdopt();
     }
-    if (name == L"VariantHost" || name == L"CommandBarContainerRoot") ScheduleNewTabShortcuts();
+    if (name == L"VariantHost" || name == L"CommandBarContainerRoot" || name == L"NavigationBarContent") ScheduleNewTabShortcuts();
     if (name == L"ActionsRow") ScheduleHoverCards();
     if (name == L"DialogOTPCountdownRoot") ScheduleCreateProfileEmoji();  // (a dialog: maybe Create Profile)
     if (name == L"ColorSwatchStack" && Engine_TweakOn(L"profileEmoji"))  // Settings > Profiles: the Emoji row with the rest
@@ -8211,7 +8211,7 @@ void Ui_OpenInNewTab(const std::wstring& text) {
 // They are kept in shortcuts.txt next to the add-on, one "Name | address | icon" per line (icon optional:
 // an emoji or text, or an image address). Right-click a shortcut to edit or remove it; "+" adds one.
 
-static const double kShortcutLift = 140, kShortcutDrop = 80, kShortcutGap = 20, kShortcutWidth = 84, kShortcutSpacing = 8;
+static const double kShortcutLift = 200, kShortcutDrop = 140, kShortcutGap = 20, kShortcutWidth = 84, kShortcutSpacing = 8;
 static const size_t kShortcutMax = 8, kShortcutPerRow = 4;
 
 struct Shortcut {
@@ -8396,6 +8396,9 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
         tile.Tag(brush);  // keeps it alive until it has loaded
         auto weakTile = winrt::make_weak(tile);
         auto weakBrush = winrt::make_weak(brush);
+        brush.ImageFailed([](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+            Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
+        });
         brush.ImageOpened([weakTile, weakBrush](auto&&, auto&&) {
             auto t = weakTile.get();
             auto b = weakBrush.get();
@@ -8424,13 +8427,19 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
                 writer.DetachStream();
                 if (mem.Size() == 0 || mem.Size() > 8 * 1024 * 1024) return;
                 mem.Seek(0);
+                Log("shortcuts: icon loaded %llu bytes: %s", (unsigned long long)mem.Size(), N(ic).c_str());
                 queue.TryEnqueue([bmp, mem] {
                     try {
                         bmp.SetSourceAsync(mem);
+                    } catch (winrt::hresult_error const& e) {
+                        Log("shortcuts: icon couldn't be shown (%08x): %s", (unsigned)e.code().value, N(std::wstring(e.message())).c_str());
                     } catch (...) {
                     }
                 });
+            } catch (winrt::hresult_error const& e) {
+                Log("shortcuts: icon couldn't be fetched (%08x): %s", (unsigned)e.code().value, N(std::wstring(e.message())).c_str());
             } catch (...) {
+                Log("shortcuts: icon couldn't be fetched");
             }
         }).detach();
     } catch (...) {
@@ -8506,6 +8515,78 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
     return button;
 }
 
+// ---- Buttons at the right end of Dia's own toolbar: history, new private window, downloads.
+static bool IsNavButton(const mux::UIElement& e) {
+    auto fe = e.try_as<mux::FrameworkElement>();
+    return fe && std::wstring(fe.Name()).rfind(L"diatweaksNav", 0) == 0;
+}
+
+static void SendCtrl(WORD key, bool shift) {
+    if (shift) SendKeys({{VK_CONTROL, true}, {VK_SHIFT, true}, {key, true}, {key, false}, {VK_SHIFT, false}, {VK_CONTROL, false}});
+    else SendKeys({{VK_CONTROL, true}, {key, true}, {key, false}, {VK_CONTROL, false}});
+}
+
+static muxc::Button NavButton(const mux::FrameworkElement& from, const wchar_t* name, const wchar_t* glyph,
+                              const wchar_t* tip, WORD key, bool shift) {
+    muxc::FontIcon icon;
+    icon.Glyph(glyph);
+    icon.FontSize(14);
+    muxc::Button b;
+    b.Name(name);
+    b.Content(icon);
+    // Dia's own button style for the toolbar (it sits in the toolbar's resources).
+    mux::Style style{nullptr};
+    for (mux::DependencyObject d = from; d && !style; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Resources().HasKey(winrt::box_value(L"NavigationBarIconButtonStyle")))
+            style = fe.Resources().Lookup(winrt::box_value(L"NavigationBarIconButtonStyle")).try_as<mux::Style>();
+    if (style) {
+        b.Style(style);
+    } else {
+        b.Width(32);
+        b.Height(32);
+        b.Padding({0, 0, 0, 0});
+        b.CornerRadius({4, 4, 4, 4});
+        b.BorderThickness({0, 0, 0, 0});
+        b.Background(muxm::SolidColorBrush(Rgba(0, 0, 0, 0)));
+    }
+    muxc::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring(tip)));
+    winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, tip);
+    b.Click([key, shift](auto&&, auto&&) {
+        try {
+            SendCtrl(key, shift);
+        } catch (...) {
+        }
+    });
+    return b;
+}
+
+static thread_local bool t_navButtons = false;
+static void UpdateNavButtons(bool on) {
+    if (!on && !t_navButtons) return;
+    for (auto h : FindNodes(L"NavigationBarContent")) {
+        auto grid = Obj<muxc::Grid>(h);
+        if (!grid) continue;
+        muxc::StackPanel right{nullptr};  // the strip at the toolbar's right end (downloads, extensions, ...)
+        for (auto const& c : grid.Children())
+            if (auto sp = c.try_as<muxc::StackPanel>(); sp && muxc::Grid::GetColumn(sp) == 2 && sp.Name().empty()) right = sp;
+        if (!right || right.Orientation() != muxc::Orientation::Horizontal) continue;
+        bool have = false;
+        for (auto const& c : right.Children())
+            if (IsNavButton(c)) have = true;
+        if (on && !have) {
+            right.Children().Append(NavButton(grid, L"diatweaksNavHistory", L"\uE81C", L"History", 'H', false));
+            right.Children().Append(NavButton(grid, L"diatweaksNavPrivate", L"\uE7B3", L"New private window", 'N', true));
+            right.Children().Append(NavButton(grid, L"diatweaksNavDownloads", L"\uE896", L"Downloads", 'J', false));
+            t_navButtons = true;
+            Log("shortcuts: toolbar buttons added");
+        } else if (!on && have) {
+            for (int i = (int)right.Children().Size() - 1; i >= 0; i--)
+                if (IsNavButton(right.Children().GetAt(i))) right.Children().RemoveAt(i);
+        }
+    }
+    if (!on) t_navButtons = false;
+}
+
 static void FillShortcutRow(ShortcutRow& r) {
     r.rows.Children().Clear();
     auto list = LoadShortcuts();
@@ -8541,10 +8622,12 @@ static void RemoveShortcutRow(ShortcutRow& r) {
 // discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
 static void UpdateNewTabShortcuts(bool discover) {
     if (!Engine_TweakOn(L"newTabShortcuts")) {
+        UpdateNavButtons(false);
         for (auto& r : t_shortcutRows) RemoveShortcutRow(r);
         t_shortcutRows.clear();
         return;
     }
+    if (discover) UpdateNavButtons(true);
     if (discover)
         for (auto h : FindNodes(L"VariantHost")) {
             auto host = Obj<mux::FrameworkElement>(h);
