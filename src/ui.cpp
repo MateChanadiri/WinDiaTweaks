@@ -35,6 +35,9 @@
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Web.Http.h>
+#include <winrt/Windows.Web.Http.Headers.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
@@ -8220,7 +8223,6 @@ struct ShortcutRow {
     winrt::weak_ref<muxc::Panel> page;           // its parent
     muxc::Canvas layer{nullptr};                 // takes no room, so Dia's layout is unchanged
     muxc::StackPanel rows{nullptr};
-    muxc::StackPanel tools{nullptr};             // private window, downloads, history, menu: right of the box
     double restH = 0;                            // the box's height with no suggestions
     muxm::Transform diaTransform{nullptr};
     std::vector<std::pair<winrt::weak_ref<mux::UIElement>, mux::Visibility>> hidden;  // the logo etc.
@@ -8294,6 +8296,8 @@ static void OpenShortcut(const winrt::weak_ref<mux::FrameworkElement>& weakBox, 
         if (!box) return;
         auto query = FindByName(box, L"QueryTextBox").try_as<muxc::RichEditBox>();
         if (!query) return Log("shortcuts: Dia's text box not found");
+        // A New Tab you come back to still holds the last address: empty the box so ours isn't added to it.
+        query.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, L"");
         query.Focus(mux::FocusState::Programmatic);
         OpenTextInNewTab(url, true);
     } catch (...) {
@@ -8383,14 +8387,9 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
     bool file = ic.size() > 2 && ic[1] == L':';
     if (!web && !file) return;
     try {
-        std::wstring uri = ic;
-        if (file) {
-            for (auto& c : uri)
-                if (c == L'\\') c = L'/';
-            uri = L"file:///" + uri;
-        }
+        auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+        if (!queue) return;
         muxm::Imaging::BitmapImage bmp;
-        bmp.UriSource(wf::Uri(uri));
         muxm::ImageBrush brush;
         brush.Stretch(muxm::Stretch::UniformToFill);
         brush.ImageSource(bmp);
@@ -8404,6 +8403,36 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
             t.Background(b);
             t.Child(nullptr);
         });
+        // The bytes are read on a worker thread; the picture is set on this one.
+        std::thread([queue, bmp, ic, web] {
+            try {
+                winrt::init_apartment();
+                namespace wss = winrt::Windows::Storage::Streams;
+                wss::InMemoryRandomAccessStream mem;
+                wss::DataWriter writer(mem);
+                if (web) {
+                    winrt::Windows::Web::Http::HttpClient client;
+                    client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Mozilla/5.0");
+                    writer.WriteBuffer(client.GetBufferAsync(wf::Uri(ic)).get());
+                } else {
+                    std::ifstream in(ic, std::ios::binary);
+                    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) return;
+                    writer.WriteBytes(bytes);
+                }
+                writer.StoreAsync().get();
+                writer.DetachStream();
+                if (mem.Size() == 0 || mem.Size() > 8 * 1024 * 1024) return;
+                mem.Seek(0);
+                queue.TryEnqueue([bmp, mem] {
+                    try {
+                        bmp.SetSourceAsync(mem);
+                    } catch (...) {
+                    }
+                });
+            } catch (...) {
+            }
+        }).detach();
     } catch (...) {
     }
 }
@@ -8477,63 +8506,6 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
     return button;
 }
 
-// Opens Dia's own menu (the one under the logo at the top left) by pressing that button for you.
-// It still opens at the logo.
-static void OpenDiaMenu(const winrt::weak_ref<mux::FrameworkElement>& weakBox) {
-    try {
-        auto box = weakBox.get();
-        if (!box) return;
-        namespace ap = winrt::Microsoft::UI::Xaml::Automation;
-        for (auto h : FindNodes(L"AppMenuButton")) {
-            auto logo = Obj<mux::FrameworkElement>(h);
-            if (!logo || logo.XamlRoot() != box.XamlRoot()) continue;
-            auto peer = ap::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(logo);
-            if (!peer) continue;
-            if (auto inv = peer.GetPattern(ap::Peers::PatternInterface::Invoke).try_as<ap::Provider::IInvokeProvider>()) {
-                inv.Invoke();
-                return;
-            }
-            if (auto ex = peer.GetPattern(ap::Peers::PatternInterface::ExpandCollapse).try_as<ap::Provider::IExpandCollapseProvider>()) {
-                ex.Expand();
-                return;
-            }
-        }
-        Log("shortcuts: Dia's menu button not found");
-    } catch (...) {
-        Log("shortcuts: couldn't open Dia's menu");
-    }
-}
-
-// A small round button.
-static muxc::Button QuickButton(const wchar_t* glyph, const wchar_t* tip, std::function<void()> action) {
-    muxc::FontIcon icon;
-    icon.Glyph(glyph);
-    icon.FontSize(15);
-    muxc::Button b;
-    b.Width(36);
-    b.Height(36);
-    b.Padding({0, 0, 0, 0});
-    b.CornerRadius({18, 18, 18, 18});
-    b.BorderBrush(muxm::SolidColorBrush(Rgba(0xff, 0xff, 0xff, 0x30)));
-    b.BorderThickness({1, 1, 1, 1});
-    b.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
-    b.Content(icon);
-    muxc::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring(tip)));
-    winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, tip);
-    b.Click([action](auto&&, auto&&) {
-        try {
-            action();
-        } catch (...) {
-        }
-    });
-    return b;
-}
-
-static void SendCtrl(WORD key, bool shift) {
-    if (shift) SendKeys({{VK_CONTROL, true}, {VK_SHIFT, true}, {key, true}, {key, false}, {VK_SHIFT, false}, {VK_CONTROL, false}});
-    else SendKeys({{VK_CONTROL, true}, {key, true}, {key, false}, {VK_CONTROL, false}});
-}
-
 static void FillShortcutRow(ShortcutRow& r) {
     r.rows.Children().Clear();
     auto list = LoadShortcuts();
@@ -8593,19 +8565,10 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.rows.Spacing(4);
             r.rows.Opacity(0);  // shown once it has its place
             FillShortcutRow(r);
-            r.tools = muxc::StackPanel();
-            r.tools.Orientation(muxc::Orientation::Horizontal);
-            r.tools.Spacing(8);
-            r.tools.Opacity(0);
-            r.tools.Children().Append(QuickButton(L"\uE7B3", L"New private window", [] { SendCtrl('N', true); }));
-            r.tools.Children().Append(QuickButton(L"\uE81C", L"History", [] { SendCtrl('H', false); }));
-            r.tools.Children().Append(QuickButton(L"\uE896", L"Downloads", [] { SendCtrl('J', false); }));
-            r.tools.Children().Append(QuickButton(L"\uE712", L"Dia menu", [wb = r.box] { OpenDiaMenu(wb); }));
             r.layer = muxc::Canvas();
             r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
             r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
             r.layer.Children().Append(r.rows);
-            r.layer.Children().Append(r.tools);
             if (auto grid = page.try_as<muxc::Grid>()) {
                 muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
                 muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
@@ -8645,16 +8608,11 @@ static void UpdateNewTabShortcuts(bool discover) {
         r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         // The shortcuts stay where they are while suggestions grow the box downward over the space the
-        // lifted box left free; the buttons sit to the right of the box, level with its first line.
+        // lifted box left free.
         double h = box.ActualHeight();
         if (r.restH <= 0 || h < r.restH - 0.5) r.restH = h;
         muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
         muxc::Canvas::SetTop(r.rows, at.Y + r.restH + kShortcutDrop + kShortcutGap);
-        double toolsW = r.tools.ActualWidth() > 0 ? r.tools.ActualWidth() : 176;
-        double left = (std::min)(at.X + box.ActualWidth() + 12, page.ActualWidth() - toolsW - 8);
-        muxc::Canvas::SetLeft(r.tools, left);
-        muxc::Canvas::SetTop(r.tools, at.Y + (std::min)(r.restH, 48.0) / 2 - 18);
-        r.tools.Opacity(1);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
                                         [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
