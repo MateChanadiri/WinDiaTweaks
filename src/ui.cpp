@@ -8441,8 +8441,13 @@ static mux::UIElement ShortcutText(const Shortcut& s) {
     return text;
 }
 
-// An image icon fills the whole rounded tile (as its background). The tile shows the letter until the
-// image has loaded, so nothing flashes black; a failed image leaves the letter.
+// An image icon fills the whole rounded tile. The picture is a layer above the tile's letter, so it covers
+// the letter; the letter is hidden once the picture has opened, and stays if the picture can't be read.
+// The bytes are kept per address, so a new tab makes a fresh picture from them (no download, and not
+// sharing one decoded picture between pages, which came out blank).
+static std::mutex g_iconMutex;
+static std::map<std::wstring, std::vector<uint8_t>> g_iconBytes;
+
 static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic) {
     bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
     bool file = ic.size() > 2 && ic[1] == L':';
@@ -8450,58 +8455,63 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
     try {
         auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
         if (!queue) return;
-        // Decoded pictures are kept, so a refill (new tab, edit) shows them at once instead of the letter.
-        static thread_local std::map<std::wstring, std::pair<muxm::Imaging::BitmapImage, bool>> cache;
-        auto hit = cache.find(ic);
-        if (hit != cache.end()) {
-            muxm::ImageBrush b;
-            b.Stretch(muxm::Stretch::UniformToFill);
-            b.ImageSource(hit->second.first);
-            tile.Background(b);
-            if (hit->second.second) {
-                tile.Child(nullptr);
-                return;
-            }
-        }
+        auto letter = tile.Child();
         muxm::Imaging::BitmapImage bmp;
         muxm::ImageBrush brush;
         brush.Stretch(muxm::Stretch::UniformToFill);
         brush.ImageSource(bmp);
-        tile.Background(brush);  // attached at once: a brush that isn't on screen may never load its image
-        auto weakTile = winrt::make_weak(tile);
-        cache[ic] = {bmp, false};
-        bmp.ImageOpened([weakTile, ic](auto&&, auto&&) {
-            if (auto it = cache.find(ic); it != cache.end()) it->second.second = true;
-            if (auto t = weakTile.get()) t.Child(nullptr);  // the letter shown until now
+        muxc::Border pic;
+        pic.CornerRadius({17, 17, 17, 17});
+        pic.Background(brush);  // on screen at once: a brush that isn't on screen may never load its image
+        muxc::Grid layers;
+        tile.Child(nullptr);
+        layers.Children().Append(letter);
+        layers.Children().Append(pic);
+        tile.Child(layers);
+        auto weakLetter = winrt::make_weak(letter);
+        auto weakPic = winrt::make_weak(pic);
+        bmp.ImageOpened([weakLetter](auto&&, auto&&) {
+            if (auto l = weakLetter.get()) l.Visibility(mux::Visibility::Collapsed);
             Log("shortcuts: icon shown");
         });
-        bmp.ImageFailed([ic, weakTile](auto&&, mux::ExceptionRoutedEventArgs const& e) {
-            cache.erase(ic);
-            if (auto t = weakTile.get()) t.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
+        bmp.ImageFailed([weakPic, ic](auto&&, mux::ExceptionRoutedEventArgs const& e) {
             Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
+            if (auto p = weakPic.get()) p.Visibility(mux::Visibility::Collapsed);  // the letter stays
+            std::lock_guard<std::mutex> lock(g_iconMutex);
+            g_iconBytes.erase(ic);
         });
-        // The bytes are read on a worker thread; the picture is set on this one.
         std::thread([queue, bmp, ic, web] {
             try {
                 winrt::init_apartment();
                 namespace wss = winrt::Windows::Storage::Streams;
+                std::vector<uint8_t> bytes;
+                {
+                    std::lock_guard<std::mutex> lock(g_iconMutex);
+                    auto it = g_iconBytes.find(ic);
+                    if (it != g_iconBytes.end()) bytes = it->second;
+                }
+                if (bytes.empty()) {
+                    if (web) {
+                        winrt::Windows::Web::Http::HttpClient client;
+                        client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Mozilla/5.0");
+                        auto buf = client.GetBufferAsync(wf::Uri(ic)).get();
+                        bytes.resize(buf.Length());
+                        if (!bytes.empty()) wss::DataReader::FromBuffer(buf).ReadBytes(bytes);
+                    } else {
+                        std::ifstream in(ic, std::ios::binary);
+                        bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    }
+                    if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) return Log("shortcuts: icon is empty or too big: %s", N(ic).c_str());
+                    Log("shortcuts: icon loaded %llu bytes: %s", (unsigned long long)bytes.size(), N(ic).c_str());
+                    std::lock_guard<std::mutex> lock(g_iconMutex);
+                    g_iconBytes[ic] = bytes;
+                }
                 wss::InMemoryRandomAccessStream mem;
                 wss::DataWriter writer(mem);
-                if (web) {
-                    winrt::Windows::Web::Http::HttpClient client;
-                    client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Mozilla/5.0");
-                    writer.WriteBuffer(client.GetBufferAsync(wf::Uri(ic)).get());
-                } else {
-                    std::ifstream in(ic, std::ios::binary);
-                    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-                    if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) return;
-                    writer.WriteBytes(bytes);
-                }
+                writer.WriteBytes(bytes);
                 writer.StoreAsync().get();
                 writer.DetachStream();
-                if (mem.Size() == 0 || mem.Size() > 8 * 1024 * 1024) return;
                 mem.Seek(0);
-                Log("shortcuts: icon loaded %llu bytes: %s", (unsigned long long)mem.Size(), N(ic).c_str());
                 queue.TryEnqueue([bmp, mem] {
                     try {
                         bmp.SetSourceAsync(mem);
