@@ -8236,6 +8236,7 @@ struct ShortcutRow {
     double lift = kShortcutLift;
     std::shared_ptr<int> pending = std::make_shared<int>(0);  // icons still loading: the shortcuts show when 0
     ULONGLONG born = 0;
+    bool widthSet = false;
     winrt::weak_ref<mux::FrameworkElement> nav;  // Dia's toolbar, for the search-box-in-toolbar option
 };
 static thread_local std::vector<ShortcutRow> t_shortcutRows;
@@ -8465,6 +8466,7 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic,
     bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
     bool file = ic.size() > 2 && ic[1] == L':';
     if (!web && !file) return;
+    if (t_noIcons) return;
     try {
         auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
         if (!queue) return;
@@ -8528,6 +8530,7 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic,
                 writer.StoreAsync().get();
                 writer.DetachStream();
                 mem.Seek(0);
+                Log("shortcuts: icon bytes ready: %s", N(ic).c_str());
                 queue.TryEnqueue([bmp, mem] {
                     try {
                         bmp.SetSourceAsync(mem);
@@ -8688,7 +8691,9 @@ static void UpdateNavButtons(bool on) {
     if (!on) t_navButtons = false;
 }
 
-static void FillShortcutRow(ShortcutRow& r) {
+static thread_local bool t_noIcons = false;
+static void FillShortcutRow(ShortcutRow& r, bool images = true) {
+    t_noIcons = !images;
     r.rows.Children().Clear();
     r.pending = std::make_shared<int>(0);
     r.born = GetTickCount64();
@@ -8706,6 +8711,8 @@ static void FillShortcutRow(ShortcutRow& r) {
     }
     double n = (double)(std::min)(total, kShortcutPerRow);
     r.rows.Width(n * kShortcutWidth + (std::max)(0.0, n - 1) * kShortcutSpacing);
+    t_noIcons = false;
+    if (!images) *r.pending = 1;  // the pictures come with the refill, once this row is on the page
 }
 
 static void RefillShortcuts() {
@@ -8716,7 +8723,10 @@ static void RemoveShortcutRow(ShortcutRow& r) {
     for (auto& [w, v] : r.hidden)
         if (auto e = w.get()) e.Visibility(v);
     r.hidden.clear();
-    if (auto box = r.box.get()) box.RenderTransform(r.diaTransform);
+    if (auto box = r.box.get()) {
+        box.RenderTransform(r.diaTransform);
+        if (r.widthSet) box.ClearValue(mux::FrameworkElement::WidthProperty());
+    }
     if (auto page = r.page.get()) {
         uint32_t at;
         if (page.Children().IndexOf(r.layer, at)) page.Children().RemoveAt(at);
@@ -8753,7 +8763,8 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.rows = muxc::StackPanel();
             r.rows.Spacing(4);
             r.rows.Opacity(0);  // shown once it has its place
-            FillShortcutRow(r);
+            // Letters only for now: pictures set up on a page that isn't on screen yet didn't load.
+            FillShortcutRow(r, false);
             r.layer = muxc::Canvas();
             r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
             r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
@@ -8770,6 +8781,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.up = up;
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
+            QueueRefill();  // now it's on the page: the pictures load
             Log("shortcuts: added to a New Tab page");
         }
     bool hideLogo = Engine_TweakOn(L"newTabHideLogo");
@@ -8828,19 +8840,28 @@ static void UpdateNewTabShortcuts(bool discover) {
         if (Engine_TweakOn(L"newTabSearchInToolbar")) {
             // Experimental: the box sits in the toolbar's middle, as an address bar would; suggestions
             // drop down from it. (Dia's own box, moved by a transform: no new element.)
+            // Level with our toolbar buttons (they are in the toolbar's row), whatever the toolbar's own size.
             if (discover || !r.nav.get())
-                for (auto n : FindNodes(L"NavigationBarContent")) {
-                    auto nav = Obj<mux::FrameworkElement>(n);
-                    if (nav && ShownOnScreen(nav)) {
-                        r.nav = winrt::make_weak(nav);
+                for (auto n : FindNodes(L"diatweaksNavHistory")) {
+                    auto b = Obj<mux::FrameworkElement>(n);
+                    if (b && ShownOnScreen(b)) {
+                        r.nav = winrt::make_weak(b);
                         break;
                     }
                 }
-            if (auto nav = r.nav.get(); nav && nav.ActualHeight() > 1) {
-                double top = box.TransformToVisual(nav).TransformPoint({0, 0}).Y;
-                double wantTop = (nav.ActualHeight() - (r.restH > 0 ? r.restH : box.ActualHeight())) / 2;
-                want = (std::max)(0.0, r.lift + (top - wantTop));
+            if (auto b = r.nav.get(); b && b.ActualHeight() > 1) {
+                double boxH = r.restH > 0 ? r.restH : box.ActualHeight();
+                double btnMid = b.TransformToVisual(page).TransformPoint({0, 0}).Y + b.ActualHeight() / 2;
+                double top = box.TransformToVisual(page).TransformPoint({0, 0}).Y;
+                want = (std::max)(0.0, r.lift + (top - (btnMid - boxH / 2)));
             }
+            // Wider, like an address bar (put back when the option is off).
+            double w = (std::min)(900.0, (std::max)(300.0, page.ActualWidth() - 340));
+            if (!(std::abs(box.Width() - w) <= 1)) box.Width(w);  // (Width is NaN until set)
+            r.widthSet = true;
+        } else if (r.widthSet) {
+            box.ClearValue(mux::FrameworkElement::WidthProperty());
+            r.widthSet = false;
         }
         if (r.up && std::abs(want - r.lift) > 0.5) {
             r.lift = want;
