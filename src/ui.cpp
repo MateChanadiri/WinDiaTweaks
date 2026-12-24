@@ -8459,6 +8459,8 @@ static mux::UIElement ShortcutText(const Shortcut& s) {
 // the letter; the letter is hidden once the picture has opened, and stays if the picture can't be read.
 // The bytes are kept per address, so a new tab makes a fresh picture from them (no download, and not
 // sharing one decoded picture between pages, which came out blank).
+// Set while a row is filled before it is on the page: no pictures yet (they load with the refill).
+static thread_local bool t_noIcons = false;
 static std::mutex g_iconMutex;
 static std::map<std::wstring, std::vector<uint8_t>> g_iconBytes;
 
@@ -8691,7 +8693,6 @@ static void UpdateNavButtons(bool on) {
     if (!on) t_navButtons = false;
 }
 
-static thread_local bool t_noIcons = false;
 static void FillShortcutRow(ShortcutRow& r, bool images = true) {
     t_noIcons = !images;
     r.rows.Children().Clear();
