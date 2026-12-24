@@ -8234,6 +8234,9 @@ struct ShortcutRow {
     bool dumped = false;
     muxm::TranslateTransform up{nullptr};  // lifts the box; shorter in a small window so it stays on the page
     double lift = kShortcutLift;
+    std::shared_ptr<int> pending = std::make_shared<int>(0);  // icons still loading: the shortcuts show when 0
+    ULONGLONG born = 0;
+    winrt::weak_ref<mux::FrameworkElement> nav;  // Dia's toolbar, for the search-box-in-toolbar option
 };
 static thread_local std::vector<ShortcutRow> t_shortcutRows;
 
@@ -8363,7 +8366,7 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
     });
     muxc::Button choose;
     choose.Content(winrt::box_value(L"Choose picture file..."));
-    choose.Click([picking, iconBox](auto&&, auto&&) {
+    choose.Click([picking, iconBox, index](auto&&, auto&&) {
         if (*picking) return;
         *picking = true;
         Log("shortcuts: opening the file dialog");
@@ -8371,7 +8374,7 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
         if (!owner) owner = GetForegroundWindow();
         auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
         // The dialog runs on a thread of its own, so it doesn't stall Dia's UI thread (and the flyout).
-        std::thread([picking, iconBox, queue, owner] {
+        std::thread([picking, iconBox, queue, owner, index] {
             std::wstring chosen;
             try {
                 winrt::init_apartment();
@@ -8379,11 +8382,21 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
             } catch (...) {
                 Log("shortcuts: file dialog failed");
             }
-            queue.TryEnqueue([picking, iconBox, chosen] {
+            queue.TryEnqueue([picking, iconBox, chosen, index] {
                 *picking = false;
+                Log("shortcuts: picked: %s", N(chosen).c_str());
                 try {
                     if (!chosen.empty()) iconBox.Text(winrt::hstring(chosen));
                 } catch (...) {
+                }
+                // The flyout may have closed while the dialog was open: an existing shortcut keeps the picture anyway.
+                if (!chosen.empty() && index >= 0) {
+                    auto items = LoadShortcuts();
+                    if ((size_t)index < items.size()) {
+                        items[index].icon = chosen;
+                        SaveShortcuts(items);
+                        QueueRefill();
+                    }
                 }
             });
         }).detach();
@@ -8448,7 +8461,7 @@ static mux::UIElement ShortcutText(const Shortcut& s) {
 static std::mutex g_iconMutex;
 static std::map<std::wstring, std::vector<uint8_t>> g_iconBytes;
 
-static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic) {
+static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic, const std::shared_ptr<int>& pending) {
     bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
     bool file = ic.size() > 2 && ic[1] == L':';
     if (!web && !file) return;
@@ -8468,13 +8481,16 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
         layers.Children().Append(letter);
         layers.Children().Append(pic);
         tile.Child(layers);
+        ++*pending;  // the row stays hidden until this picture has opened (or failed), so nothing flashes
         auto weakLetter = winrt::make_weak(letter);
         auto weakPic = winrt::make_weak(pic);
-        bmp.ImageOpened([weakLetter](auto&&, auto&&) {
+        bmp.ImageOpened([weakLetter, pending](auto&&, auto&&) {
+            --*pending;
             if (auto l = weakLetter.get()) l.Visibility(mux::Visibility::Collapsed);
             Log("shortcuts: icon shown");
         });
-        bmp.ImageFailed([weakPic, ic](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+        bmp.ImageFailed([weakPic, ic, pending](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+            --*pending;
             Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
             if (auto p = weakPic.get()) p.Visibility(mux::Visibility::Collapsed);  // the letter stays
             std::lock_guard<std::mutex> lock(g_iconMutex);
@@ -8531,7 +8547,8 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
 }
 
 // One tile: an icon over its name. index -1 is the "+" tile.
-static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::weak_ref<mux::FrameworkElement>& box) {
+static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::weak_ref<mux::FrameworkElement>& box,
+                                   const std::shared_ptr<int>& pending) {
     muxc::Border tile;
     tile.Width(56);
     tile.Height(56);
@@ -8549,7 +8566,7 @@ static muxc::Button ShortcutButton(int index, const Shortcut& s, const winrt::we
         tile.Child(plus);
     } else {
         tile.Child(ShortcutText(s));
-        ApplyShortcutImage(tile, s.icon);
+        ApplyShortcutImage(tile, s.icon, pending);
     }
 
     muxc::TextBlock label;
@@ -8673,6 +8690,9 @@ static void UpdateNavButtons(bool on) {
 
 static void FillShortcutRow(ShortcutRow& r) {
     r.rows.Children().Clear();
+    r.pending = std::make_shared<int>(0);
+    r.born = GetTickCount64();
+    r.rows.Opacity(0);
     auto list = LoadShortcuts();
     size_t total = list.size() + (list.size() < kShortcutMax ? 1 : 0);
     for (size_t i = 0; i < total; i += kShortcutPerRow) {
@@ -8680,8 +8700,8 @@ static void FillShortcutRow(ShortcutRow& r) {
         line.Orientation(muxc::Orientation::Horizontal);
         line.Spacing(kShortcutSpacing);
         for (size_t j = i; j < total && j < i + kShortcutPerRow; j++)
-            line.Children().Append(j < list.size() ? ShortcutButton((int)j, list[j], r.box)
-                                                   : ShortcutButton(-1, Shortcut{}, r.box));
+            line.Children().Append(j < list.size() ? ShortcutButton((int)j, list[j], r.box, r.pending)
+                                                   : ShortcutButton(-1, Shortcut{}, r.box, r.pending));
         r.rows.Children().Append(line);
     }
     double n = (double)(std::min)(total, kShortcutPerRow);
@@ -8724,6 +8744,8 @@ static void UpdateNewTabShortcuts(bool discover) {
             if (have) continue;
             auto page = muxm::VisualTreeHelper::GetParent(box).try_as<muxc::Panel>();
             if (!page) continue;
+            // Only Dia's New Tab page: a chat tab has the same box, at the bottom.
+            if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(page) != L"newTabPage") continue;
 
             ShortcutRow r;
             r.box = winrt::make_weak(box);
@@ -8755,6 +8777,11 @@ static void UpdateNewTabShortcuts(bool discover) {
         auto box = r.box.get();
         auto page = r.page.get();
         if (!box || !page) continue;
+        if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(page) != L"newTabPage") {
+            RemoveShortcutRow(r);  // the tab is no longer a New Tab (a chat, say)
+            r.page = {};
+            continue;
+        }
         // The page's other pieces (Dia's logo): hidden while "Hide Dia logo" is on, put back when it's off.
         if (hideLogo) {
             for (auto const& c : page.Children()) {
@@ -8792,12 +8819,29 @@ static void UpdateNewTabShortcuts(bool discover) {
             };
             walk(page, 0);
         }
-        r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
+        if (*r.pending <= 0 || GetTickCount64() - r.born > 700) r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         // Where Dia puts the box before our lift. In a small window that is near the top, so lift less:
         // the box must not go up over the toolbar.
         double natural = at.Y + r.lift;
         double want = (std::min)(kShortcutLift, (std::max)(0.0, natural - 24));
+        if (Engine_TweakOn(L"newTabSearchInToolbar")) {
+            // Experimental: the box sits in the toolbar's middle, as an address bar would; suggestions
+            // drop down from it. (Dia's own box, moved by a transform: no new element.)
+            if (discover || !r.nav.get())
+                for (auto n : FindNodes(L"NavigationBarContent")) {
+                    auto nav = Obj<mux::FrameworkElement>(n);
+                    if (nav && ShownOnScreen(nav)) {
+                        r.nav = winrt::make_weak(nav);
+                        break;
+                    }
+                }
+            if (auto nav = r.nav.get(); nav && nav.ActualHeight() > 1) {
+                double top = box.TransformToVisual(nav).TransformPoint({0, 0}).Y;
+                double wantTop = (nav.ActualHeight() - (r.restH > 0 ? r.restH : box.ActualHeight())) / 2;
+                want = (std::max)(0.0, r.lift + (top - wantTop));
+            }
+        }
         if (r.up && std::abs(want - r.lift) > 0.5) {
             r.lift = want;
             r.up.Y(-want);
