@@ -55,6 +55,8 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <map>
+#include <cmath>
 
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
@@ -8230,6 +8232,8 @@ struct ShortcutRow {
     std::vector<std::pair<winrt::weak_ref<mux::UIElement>, mux::Visibility>> hidden;  // the logo etc.
     bool placed = false;
     bool dumped = false;
+    muxm::TranslateTransform up{nullptr};  // lifts the box; shorter in a small window so it stays on the page
+    double lift = kShortcutLift;
 };
 static thread_local std::vector<ShortcutRow> t_shortcutRows;
 
@@ -8309,16 +8313,19 @@ static void OpenShortcut(const winrt::weak_ref<mux::FrameworkElement>& weakBox, 
 }
 
 // A file dialog for the icon: the picture is copied into an icons folder next to shortcuts.txt.
-static std::wstring PickImageFile() {
+static std::wstring PickImageFile(HWND owner) {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = GetForegroundWindow();
+    ofn.hwndOwner = owner;
     ofn.lpstrFilter = L"Pictures\0*.png;*.jpg;*.jpeg;*.webp;*.ico;*.bmp;*.gif\0All files\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return L"";
+    if (!GetOpenFileNameW(&ofn)) {
+        Log("shortcuts: file dialog closed without a file (error %lu)", CommDlgExtendedError());
+        return L"";
+    }
     std::wstring from(file), dir = Engine_Dir() + L"\\icons";
     CreateDirectoryW(dir.c_str(), nullptr);
     std::wstring to = dir + L"\\" + from.substr(from.find_last_of(L"\\/") + 1);
@@ -8357,10 +8364,29 @@ static void ShowShortcutEditor(const mux::FrameworkElement& anchor, int index) {
     muxc::Button choose;
     choose.Content(winrt::box_value(L"Choose picture file..."));
     choose.Click([picking, iconBox](auto&&, auto&&) {
+        if (*picking) return;
         *picking = true;
-        std::wstring chosen = PickImageFile();
-        *picking = false;
-        if (!chosen.empty()) iconBox.Text(winrt::hstring(chosen));
+        Log("shortcuts: opening the file dialog");
+        HWND owner = GetActiveWindow();
+        if (!owner) owner = GetForegroundWindow();
+        auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+        // The dialog runs on a thread of its own, so it doesn't stall Dia's UI thread (and the flyout).
+        std::thread([picking, iconBox, queue, owner] {
+            std::wstring chosen;
+            try {
+                winrt::init_apartment();
+                chosen = PickImageFile(owner);
+            } catch (...) {
+                Log("shortcuts: file dialog failed");
+            }
+            queue.TryEnqueue([picking, iconBox, chosen] {
+                *picking = false;
+                try {
+                    if (!chosen.empty()) iconBox.Text(winrt::hstring(chosen));
+                } catch (...) {
+                }
+            });
+        }).detach();
     });
     root.Children().Append(choose);
 
@@ -8424,17 +8450,34 @@ static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic)
     try {
         auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
         if (!queue) return;
+        // Decoded pictures are kept, so a refill (new tab, edit) shows them at once instead of the letter.
+        static thread_local std::map<std::wstring, std::pair<muxm::Imaging::BitmapImage, bool>> cache;
+        auto hit = cache.find(ic);
+        if (hit != cache.end()) {
+            muxm::ImageBrush b;
+            b.Stretch(muxm::Stretch::UniformToFill);
+            b.ImageSource(hit->second.first);
+            tile.Background(b);
+            if (hit->second.second) {
+                tile.Child(nullptr);
+                return;
+            }
+        }
         muxm::Imaging::BitmapImage bmp;
         muxm::ImageBrush brush;
         brush.Stretch(muxm::Stretch::UniformToFill);
         brush.ImageSource(bmp);
         tile.Background(brush);  // attached at once: a brush that isn't on screen may never load its image
         auto weakTile = winrt::make_weak(tile);
-        bmp.ImageOpened([weakTile](auto&&, auto&&) {
+        cache[ic] = {bmp, false};
+        bmp.ImageOpened([weakTile, ic](auto&&, auto&&) {
+            if (auto it = cache.find(ic); it != cache.end()) it->second.second = true;
             if (auto t = weakTile.get()) t.Child(nullptr);  // the letter shown until now
             Log("shortcuts: icon shown");
         });
-        bmp.ImageFailed([](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+        bmp.ImageFailed([ic, weakTile](auto&&, mux::ExceptionRoutedEventArgs const& e) {
+            cache.erase(ic);
+            if (auto t = weakTile.get()) t.Background(muxm::SolidColorBrush(Rgba(0x80, 0x80, 0x80, 0x33)));
             Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
         });
         // The bytes are read on a worker thread; the picture is set on this one.
@@ -8692,6 +8735,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             muxm::TranslateTransform up;
             up.Y(-kShortcutLift);
             box.RenderTransform(up);
+            r.up = up;
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
             Log("shortcuts: added to a New Tab page");
@@ -8740,12 +8784,21 @@ static void UpdateNewTabShortcuts(bool discover) {
         }
         r.rows.Opacity(1);  // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
+        // Where Dia puts the box before our lift. In a small window that is near the top, so lift less:
+        // the box must not go up over the toolbar.
+        double natural = at.Y + r.lift;
+        double want = (std::min)(kShortcutLift, (std::max)(0.0, natural - 24));
+        if (r.up && std::abs(want - r.lift) > 0.5) {
+            r.lift = want;
+            r.up.Y(-want);
+            at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
+        }
         // The shortcuts stay where they are while suggestions grow the box downward over the space the
         // lifted box left free.
         double h = box.ActualHeight();
         if (r.restH <= 0 || h < r.restH - 0.5) r.restH = h;
         muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
-        muxc::Canvas::SetTop(r.rows, at.Y + r.restH + kShortcutDrop + kShortcutGap);
+        muxc::Canvas::SetTop(r.rows, natural + r.restH + kShortcutDrop + kShortcutGap - kShortcutLift);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
                                         [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
