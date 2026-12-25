@@ -8754,6 +8754,9 @@ static void FillShortcutRow(ShortcutRow& r, bool images = true) {
     r.pending = std::make_shared<int>(0);
     r.born = GetTickCount64();
     r.rows.Opacity(0);
+    // (the page, not Dia's search box: the box arrives later than the shortcuts)
+    winrt::weak_ref<mux::FrameworkElement> where;
+    if (auto pg = r.page.get()) where = winrt::make_weak(pg.try_as<mux::FrameworkElement>());
     auto list = LoadShortcuts();
     size_t total = list.size() + (list.size() < kShortcutMax ? 1 : 0);
     for (size_t i = 0; i < total; i += kShortcutPerRow) {
@@ -8761,8 +8764,8 @@ static void FillShortcutRow(ShortcutRow& r, bool images = true) {
         line.Orientation(muxc::Orientation::Horizontal);
         line.Spacing(kShortcutSpacing);
         for (size_t j = i; j < total && j < i + kShortcutPerRow; j++)
-            line.Children().Append(j < list.size() ? ShortcutButton((int)j, list[j], r.box, r.pending)
-                                                   : ShortcutButton(-1, Shortcut{}, r.box, r.pending));
+            line.Children().Append(j < list.size() ? ShortcutButton((int)j, list[j], where, r.pending)
+                                                   : ShortcutButton(-1, Shortcut{}, where, r.pending));
         r.rows.Children().Append(line);
     }
     double n = (double)(std::min)(total, kShortcutPerRow);
@@ -8794,7 +8797,6 @@ static void RemoveShortcutRow(ShortcutRow& r) {
     if (auto box = r.box.get()) {
         box.RenderTransform(r.diaTransform);
         if (r.widthSet) ClearToolbarWidth(r, box);
-        box.Opacity(r.boxOpacity);
     }
     if (auto page = r.page.get()) {
         uint32_t at;
@@ -8803,6 +8805,21 @@ static void RemoveShortcutRow(ShortcutRow& r) {
 }
 
 // discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
+// Dia's New Tab page: the grid (AutomationId "newTabPage") a little below a tab's VariantHost.
+static muxc::Panel FindNewTabPage(mux::DependencyObject d, int depth = 0) {
+    int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+    for (int i = 0; i < n; i++) {
+        auto c = muxm::VisualTreeHelper::GetChild(d, i);
+        if (auto panel = c.try_as<muxc::Panel>())
+            if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(panel) == L"newTabPage") return panel;
+        if (depth < 4)
+            if (auto found = FindNewTabPage(c, depth + 1)) return found;
+    }
+    return nullptr;
+}
+
+// discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
+// The shortcuts go onto the page as soon as the page exists, without waiting for Dia's search box.
 static void UpdateNewTabShortcuts(bool discover) {
     if (!Engine_TweakOn(L"newTabShortcuts")) {
         UpdateNavButtons(false);
@@ -8820,19 +8837,14 @@ static void UpdateNewTabShortcuts(bool discover) {
         for (auto h : FindNodes(L"VariantHost")) {
             auto host = Obj<mux::FrameworkElement>(h);
             if (!host || !ShownOnScreen(host)) continue;
-            auto box = FindByName(host, L"CommandBarContainerRoot");
-            if (!box) continue;
+            auto page = FindNewTabPage(host);  // (a chat tab has no such page)
+            if (!page) continue;
             bool have = false;
             for (auto& r : t_shortcutRows)
-                if (r.box.get() == box) have = true;
+                if (r.page.get() == page) have = true;
             if (have) continue;
-            auto page = muxm::VisualTreeHelper::GetParent(box).try_as<muxc::Panel>();
-            if (!page) continue;
-            // Only Dia's New Tab page: a chat tab has the same box, at the bottom.
-            if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(page) != L"newTabPage") continue;
 
             ShortcutRow r;
-            r.box = winrt::make_weak(box);
             r.page = winrt::make_weak(page);
             r.rows = muxc::StackPanel();
             r.rows.Spacing(4);
@@ -8847,37 +8859,45 @@ static void UpdateNewTabShortcuts(bool discover) {
                 muxc::Grid::SetRowSpan(r.layer, (std::max)(1, (int)grid.RowDefinitions().Size()));
                 muxc::Grid::SetColumnSpan(r.layer, (std::max)(1, (int)grid.ColumnDefinitions().Size()));
             }
-            // Moved before the next frame is drawn (this runs from the Rendering event), so it never flashes.
-            r.diaTransform = box.RenderTransform();
-            r.boxOpacity = box.Opacity();
-            box.Opacity(0);
-            muxm::TranslateTransform up;
-            up.Y(-kShortcutLift);
-            box.RenderTransform(up);
-            r.up = up;
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
             QueueRefill();  // now it's on the page: the pictures load
             Log("shortcuts: added to a New Tab page");
         }
     bool hideLogo = Engine_TweakOn(L"newTabHideLogo");
+    bool inToolbar = Engine_TweakOn(L"newTabSearchInToolbar");
     for (auto& r : t_shortcutRows) {
-        auto box = r.box.get();
         auto page = r.page.get();
-        if (!box || !page) continue;
+        if (!page) continue;
         if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(page) != L"newTabPage") {
-            RemoveShortcutRow(r);  // the tab is no longer a New Tab (a chat, say)
+            RemoveShortcutRow(r);  // the tab is no longer a New Tab
             r.page = {};
             continue;
+        }
+        auto box = r.box.get();
+        if (!box) {
+            // Dia's search box arrives a little after the page: take hold of it (before its first frame).
+            auto found = FindByName(page, L"CommandBarContainerRoot");
+            if (found && muxm::VisualTreeHelper::GetParent(found) == page) {
+                box = found;
+                r.box = winrt::make_weak(box);
+                r.diaTransform = box.RenderTransform();
+                muxm::TranslateTransform up;
+                up.Y(-kShortcutLift);
+                box.RenderTransform(up);
+                r.up = up;
+                r.lift = kShortcutLift;
+            }
         }
         // The page's other pieces (Dia's logo): hidden while "Hide Dia logo" is on, put back when it's off.
         if (hideLogo) {
             for (auto const& c : page.Children()) {
                 if (c == box || c == r.layer || c.Visibility() != mux::Visibility::Visible) continue;
+                auto fe = c.try_as<mux::FrameworkElement>();
+                if (!fe || fe.Name() == L"CommandBarContainerRoot") continue;
                 // Only small pieces (the logo). A piece nearly as big as the page is the animated
                 // background: it stays. Not yet laid out (size 0): looked at again on the next pass.
-                auto fe = c.try_as<mux::FrameworkElement>();
-                if (!fe || fe.ActualWidth() < 1 || fe.ActualHeight() < 1) continue;
+                if (fe.ActualWidth() < 1 || fe.ActualHeight() < 1) continue;
                 if (fe.ActualWidth() >= 0.8 * page.ActualWidth() && fe.ActualHeight() >= 0.8 * page.ActualHeight()) continue;
                 r.hidden.push_back({winrt::make_weak(c), c.Visibility()});
                 c.Visibility(mux::Visibility::Collapsed);
@@ -8887,43 +8907,24 @@ static void UpdateNewTabShortcuts(bool discover) {
                 if (auto e = w.get()) e.Visibility(v);
             r.hidden.clear();
         }
-        if (box.ActualWidth() < 1) continue;
-        if (!r.dumped && hideLogo) {  // (for finding the logo: tap.log lists the page's pieces once)
-            r.dumped = true;
-            std::function<void(mux::DependencyObject, int)> walk = [&](mux::DependencyObject d, int depth) {
-                int n = muxm::VisualTreeHelper::GetChildrenCount(d);
-                for (int i = 0; i < n; i++) {
-                    auto c = muxm::VisualTreeHelper::GetChild(d, i);
-                    auto fe = c.try_as<mux::FrameworkElement>();
-                    if (!fe) continue;
-                    if (fe == box || fe == r.layer) continue;
-                    std::ostringstream o;
-                    DescribeElement(o, fe, depth);
-                    std::string line = o.str();
-                    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-                    Log("shortcuts: page %s", line.substr(0, 600).c_str());
-                    if (depth < 4) walk(c, depth + 1);
-                }
-            };
-            walk(page, 0);
-        }
-        ULONGLONG waited = GetTickCount64() - r.born;
-        bool rowsReady = *r.pending <= 0 || waited > 400;
+        if (page.ActualWidth() < 1) continue;
+        bool rowsReady = *r.pending <= 0 || GetTickCount64() - r.born > 400;
         if (rowsReady) r.rows.Opacity(1);
-        // The box and the shortcuts appear together, once the pictures are in and the box has its place.
-        if (!r.shown && rowsReady && (!Engine_TweakOn(L"newTabSearchInToolbar") || r.nav.get() || waited > 400)) {
-            r.shown = true;
-            box.Opacity(r.boxOpacity);
+        double restH = r.restH > 0 ? r.restH : 120;
+        if (!box || box.ActualWidth() < 1) {
+            // Not there yet: where Dia will put it (about 52% down the page), so nothing jumps later.
+            muxc::Canvas::SetLeft(r.rows, (page.ActualWidth() - r.rows.Width()) / 2);
+            muxc::Canvas::SetTop(r.rows, page.ActualHeight() * 0.5233 + restH + kShortcutDrop + kShortcutGap - kShortcutLift);
+            continue;
         }
-        // (the box's height includes its suggestions, so the shortcuts move down with them)
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         // Where Dia puts the box before our lift. In a small window that is near the top, so lift less:
         // the box must not go up over the toolbar.
         double natural = at.Y + r.lift;
         double want = (std::min)(kShortcutLift, (std::max)(0.0, natural - 24));
-        if (Engine_TweakOn(L"newTabSearchInToolbar")) {
-            // Experimental: the box sits in the toolbar's middle, as an address bar would; suggestions
-            // drop down from it. (Dia's own box, moved by a transform: no new element.)
+        if (inToolbar) {
+            // Experimental: the box sits in the toolbar, as an address bar would; suggestions drop down
+            // from it. (Dia's own box, moved by a transform: no new element.)
             // Level with our toolbar buttons (they are in the toolbar's row), whatever the toolbar's own size.
             if (discover || !r.nav.get())
                 for (auto n : FindNodes(L"diatweaksNavHistory")) {
@@ -8933,18 +8934,17 @@ static void UpdateNewTabShortcuts(bool discover) {
                         break;
                     }
                 }
+            auto card = r.card.get();
+            if (!card) {
+                card = FindByName(box, L"CommandBarCard").try_as<mux::FrameworkElement>();
+                if (card) r.card = winrt::make_weak(card);
+            }
             if (auto b = r.nav.get(); b && b.ActualHeight() > 1) {
-                auto card = r.card.get();
-                if (!card) {
-                    card = FindByName(box, L"CommandBarCard").try_as<mux::FrameworkElement>();
-                    if (card) r.card = winrt::make_weak(card);
-                }
-                double ch = card ? card.ActualHeight() : 60;
-                if (ch > 1 && (r.restCard <= 0 || ch < r.restCard - 0.5)) r.restCard = ch;
-                double boxH = r.restCard > 0 ? r.restCard : 60;  // the card, not the box (which has an empty row below)
-                double btnMid = b.TransformToVisual(page).TransformPoint({0, 0}).Y + b.ActualHeight() / 2;
+                // The card is taller than the toolbar, so its top sits at the toolbar's top edge (just
+                // under the tabs) and it hangs down over the page: nothing of it is under the tab strip.
+                double btnTop = b.TransformToVisual(page).TransformPoint({0, 0}).Y;
                 double top = box.TransformToVisual(page).TransformPoint({0, 0}).Y;
-                want = (std::max)(0.0, r.lift + (top - (btnMid - boxH / 2)));
+                want = (std::max)(0.0, r.lift + (top - (btnTop - 4)));
             }
             // Wider, like an address bar (put back when the option is off).
             double w = (std::max)(300.0, page.ActualWidth() - 300);  // from after the back buttons to before the right ones
@@ -8954,7 +8954,7 @@ static void UpdateNewTabShortcuts(bool discover) {
                 if (!(std::abs(e.Width() - w) <= 1)) e.Width(w);  // (Width is NaN until set)
             };
             stretch(box);
-            if (auto c = r.card.get()) stretch(c);
+            if (card) stretch(card);
             r.widthSet = true;
         } else if (r.widthSet) {
             ClearToolbarWidth(r, box);
@@ -8962,17 +8962,16 @@ static void UpdateNewTabShortcuts(bool discover) {
         if (r.up && std::abs(want - r.lift) > 0.5) {
             r.lift = want;
             r.up.Y(-want);
-            at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
         }
         // The shortcuts stay where they are while suggestions grow the box downward over the space the
         // lifted box left free.
         double h = box.ActualHeight();
         if (r.restH <= 0 || h < r.restH - 0.5) r.restH = h;
-        muxc::Canvas::SetLeft(r.rows, at.X + (box.ActualWidth() - r.rows.Width()) / 2);
+        muxc::Canvas::SetLeft(r.rows, (page.ActualWidth() - r.rows.Width()) / 2);
         muxc::Canvas::SetTop(r.rows, natural + r.restH + kShortcutDrop + kShortcutGap - kShortcutLift);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
-                                        [](const ShortcutRow& r) { return !r.box.get() || !r.page.get(); }),
+                                        [](const ShortcutRow& r) { return !r.page.get(); }),
                          t_shortcutRows.end());
 }
 
