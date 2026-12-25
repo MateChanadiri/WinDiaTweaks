@@ -55,6 +55,8 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <functional>
+#include <winrt/Windows.Graphics.Imaging.h>
 #include <map>
 #include <cmath>
 
@@ -8468,90 +8470,139 @@ static thread_local bool t_noIcons = false;
 static std::mutex g_iconMutex;
 static std::map<std::wstring, std::vector<uint8_t>> g_iconBytes;
 
-static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic, const std::shared_ptr<int>& pending) {
+// Pictures are decoded once, into a WriteableBitmap kept for the whole session and shared by every tab, and
+// they are loaded as soon as Dia starts (see PreloadShortcutIcons). A new tab then has its pictures in the
+// very first frame: nothing to wait for, so nothing flashes.
+static thread_local std::map<std::wstring, muxm::Imaging::WriteableBitmap> t_iconBitmaps;
+static thread_local std::map<std::wstring, std::vector<std::function<void(muxm::Imaging::WriteableBitmap)>>> t_iconWaiters;
+
+// done runs on this (UI) thread, at once when the picture is ready, with null if it can't be read.
+static void LoadIconBitmap(const std::wstring& ic, std::function<void(muxm::Imaging::WriteableBitmap)> done) {
+    if (auto hit = t_iconBitmaps.find(ic); hit != t_iconBitmaps.end()) {
+        if (done) done(hit->second);
+        return;
+    }
+    bool already = t_iconWaiters.count(ic) > 0;
+    t_iconWaiters[ic];  // (marks it as loading)
+    if (done) t_iconWaiters[ic].push_back(std::move(done));
+    if (already) return;
+    auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    if (!queue) return;
     bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
-    bool file = ic.size() > 2 && ic[1] == L':';
-    if (!web && !file) return;
-    if (t_noIcons) return;
-    try {
-        auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
-        if (!queue) return;
-        auto letter = tile.Child();
-        muxm::Imaging::BitmapImage bmp;
-        muxm::ImageBrush brush;
-        brush.Stretch(muxm::Stretch::UniformToFill);
-        brush.ImageSource(bmp);
-        muxc::Border pic;
-        pic.CornerRadius({17, 17, 17, 17});
-        pic.Background(brush);  // on screen at once: a brush that isn't on screen may never load its image
-        muxc::Grid layers;
-        tile.Child(nullptr);
-        layers.Children().Append(letter);
-        layers.Children().Append(pic);
-        tile.Child(layers);
-        ++*pending;  // the row stays hidden until this picture has opened (or failed), so nothing flashes
-        auto weakLetter = winrt::make_weak(letter);
-        auto weakPic = winrt::make_weak(pic);
-        bmp.ImageOpened([weakLetter, pending](auto&&, auto&&) {
-            --*pending;
-            if (auto l = weakLetter.get()) l.Visibility(mux::Visibility::Collapsed);
-            Log("shortcuts: icon shown");
-        });
-        bmp.ImageFailed([weakPic, ic, pending](auto&&, mux::ExceptionRoutedEventArgs const& e) {
-            --*pending;
-            Log("shortcuts: icon image can't be decoded: %s", N(std::wstring(e.ErrorMessage())).c_str());
-            if (auto p = weakPic.get()) p.Visibility(mux::Visibility::Collapsed);  // the letter stays
-            std::lock_guard<std::mutex> lock(g_iconMutex);
-            g_iconBytes.erase(ic);
-        });
-        std::thread([queue, bmp, ic, web] {
-            try {
-                winrt::init_apartment();
-                namespace wss = winrt::Windows::Storage::Streams;
-                std::vector<uint8_t> bytes;
-                {
-                    std::lock_guard<std::mutex> lock(g_iconMutex);
-                    auto it = g_iconBytes.find(ic);
-                    if (it != g_iconBytes.end()) bytes = it->second;
-                }
-                if (bytes.empty()) {
-                    if (web) {
-                        winrt::Windows::Web::Http::HttpClient client;
-                        client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Mozilla/5.0");
-                        auto buf = client.GetBufferAsync(wf::Uri(ic)).get();
-                        bytes.resize(buf.Length());
-                        if (!bytes.empty()) wss::DataReader::FromBuffer(buf).ReadBytes(bytes);
-                    } else {
-                        std::ifstream in(ic, std::ios::binary);
-                        bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::thread([queue, ic, web] {
+        auto finish = [queue, ic](winrt::Windows::Storage::Streams::InMemoryRandomAccessStream mem, int w, int h) {
+            queue.TryEnqueue([ic, mem, w, h] {
+                muxm::Imaging::WriteableBitmap wb{nullptr};
+                try {
+                    if (mem) {
+                        wb = muxm::Imaging::WriteableBitmap(w, h);
+                        wb.SetSource(mem);  // (decodes right here)
+                        t_iconBitmaps[ic] = wb;
                     }
-                    if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) return Log("shortcuts: icon is empty or too big: %s", N(ic).c_str());
-                    Log("shortcuts: icon loaded %llu bytes: %s", (unsigned long long)bytes.size(), N(ic).c_str());
-                    std::lock_guard<std::mutex> lock(g_iconMutex);
-                    g_iconBytes[ic] = bytes;
+                } catch (winrt::hresult_error const& e) {
+                    wb = nullptr;
+                    Log("shortcuts: icon can't be decoded (%08x): %s", (unsigned)e.code().value, N(ic).c_str());
+                } catch (...) {
+                    wb = nullptr;
                 }
+                if (wb) Log("shortcuts: icon ready: %s", N(ic).c_str());
+                auto waiters = std::move(t_iconWaiters[ic]);
+                t_iconWaiters.erase(ic);
+                for (auto& f : waiters) f(wb);
+            });
+        };
+        try {
+            winrt::init_apartment();
+            namespace wss = winrt::Windows::Storage::Streams;
+            std::vector<uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(g_iconMutex);
+                auto it = g_iconBytes.find(ic);
+                if (it != g_iconBytes.end()) bytes = it->second;
+            }
+            if (bytes.empty()) {
+                if (web) {
+                    winrt::Windows::Web::Http::HttpClient client;
+                    client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Mozilla/5.0");
+                    auto buf = client.GetBufferAsync(wf::Uri(ic)).get();
+                    bytes.resize(buf.Length());
+                    if (!bytes.empty()) wss::DataReader::FromBuffer(buf).ReadBytes(bytes);
+                } else {
+                    std::ifstream in(ic, std::ios::binary);
+                    bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                }
+                if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) {
+                    Log("shortcuts: icon is empty or too big: %s", N(ic).c_str());
+                    return finish(nullptr, 0, 0);
+                }
+                Log("shortcuts: icon loaded %llu bytes: %s", (unsigned long long)bytes.size(), N(ic).c_str());
+                std::lock_guard<std::mutex> lock(g_iconMutex);
+                g_iconBytes[ic] = bytes;
+            }
+            auto stream = [&bytes] {
                 wss::InMemoryRandomAccessStream mem;
                 wss::DataWriter writer(mem);
                 writer.WriteBytes(bytes);
                 writer.StoreAsync().get();
                 writer.DetachStream();
                 mem.Seek(0);
-                Log("shortcuts: icon bytes ready: %s", N(ic).c_str());
-                queue.TryEnqueue([bmp, mem] {
-                    try {
-                        bmp.SetSourceAsync(mem);
-                    } catch (winrt::hresult_error const& e) {
-                        Log("shortcuts: icon couldn't be shown (%08x): %s", (unsigned)e.code().value, N(std::wstring(e.message())).c_str());
-                    } catch (...) {
-                    }
-                });
-            } catch (winrt::hresult_error const& e) {
-                Log("shortcuts: icon couldn't be fetched (%08x): %s", (unsigned)e.code().value, N(std::wstring(e.message())).c_str());
-            } catch (...) {
-                Log("shortcuts: icon couldn't be fetched");
+                return mem;
+            };
+            auto probe = stream();
+            auto decoder = winrt::Windows::Graphics::Imaging::BitmapDecoder::CreateAsync(probe).get();
+            int w = (int)decoder.PixelWidth(), h = (int)decoder.PixelHeight();
+            finish(stream(), w, h);
+        } catch (winrt::hresult_error const& e) {
+            Log("shortcuts: icon couldn't be fetched (%08x): %s", (unsigned)e.code().value, N(std::wstring(e.message())).c_str());
+            std::lock_guard<std::mutex> lock(g_iconMutex);
+            g_iconBytes.erase(ic);
+            finish(nullptr, 0, 0);
+        } catch (...) {
+            Log("shortcuts: icon couldn't be fetched");
+            finish(nullptr, 0, 0);
+        }
+    }).detach();
+}
+
+// An image icon fills the whole rounded tile, as a layer above the tile's letter (hidden once the picture
+// is in; it stays when the picture can't be read).
+static void ApplyShortcutImage(const muxc::Border& tile, const std::wstring& ic, const std::shared_ptr<int>& pending) {
+    bool web = ic.rfind(L"http://", 0) == 0 || ic.rfind(L"https://", 0) == 0;
+    bool file = ic.size() > 2 && ic[1] == L':';
+    if (!web && !file) return;
+    if (t_noIcons) return;
+    try {
+        auto letter = tile.Child();
+        muxm::ImageBrush brush;
+        brush.Stretch(muxm::Stretch::UniformToFill);
+        muxc::Border pic;
+        pic.CornerRadius({17, 17, 17, 17});
+        pic.Background(brush);
+        muxc::Grid layers;
+        tile.Child(nullptr);
+        layers.Children().Append(letter);
+        layers.Children().Append(pic);
+        tile.Child(layers);
+        ++*pending;  // the row stays hidden until this picture is in (at once, when it is already loaded)
+        LoadIconBitmap(ic, [weakLetter = winrt::make_weak(letter), weakPic = winrt::make_weak(pic), brush, pending](muxm::Imaging::WriteableBitmap wb) {
+            --*pending;
+            if (!wb) {
+                if (auto p = weakPic.get()) p.Visibility(mux::Visibility::Collapsed);  // the letter stays
+                return;
             }
-        }).detach();
+            brush.ImageSource(wb);
+            if (auto l = weakLetter.get()) l.Visibility(mux::Visibility::Collapsed);
+        });
     } catch (...) {
+    }
+}
+
+// Loads every shortcut's picture now (when Dia starts, and after an edit), so new tabs have them ready.
+static void PreloadShortcutIcons() {
+    for (auto& sc : LoadShortcuts()) {
+        bool web = sc.icon.rfind(L"http://", 0) == 0 || sc.icon.rfind(L"https://", 0) == 0;
+        bool file = sc.icon.size() > 2 && sc.icon[1] == L':';
+        if (web || file) LoadIconBitmap(sc.icon, nullptr);
     }
 }
 
@@ -8721,6 +8772,7 @@ static void FillShortcutRow(ShortcutRow& r, bool images = true) {
 }
 
 static void RefillShortcuts() {
+    PreloadShortcutIcons();
     for (auto& r : t_shortcutRows) FillShortcutRow(r);
 }
 
@@ -8748,6 +8800,11 @@ static void UpdateNewTabShortcuts(bool discover) {
         return;
     }
     if (discover) UpdateNavButtons(true);
+    static thread_local bool preloaded = false;
+    if (!preloaded) {
+        preloaded = true;
+        PreloadShortcutIcons();  // at Dia's start: the pictures are ready before the first New Tab
+    }
     if (discover)
         for (auto h : FindNodes(L"VariantHost")) {
             auto host = Obj<mux::FrameworkElement>(h);
