@@ -8497,7 +8497,7 @@ static void LoadIconBitmap(const std::wstring& ic, std::function<void(muxm::Imag
                     if (mem) {
                         wb = muxm::Imaging::WriteableBitmap(w, h);
                         wb.SetSource(mem);  // (decodes right here)
-                        t_iconBitmaps[ic] = wb;
+                        t_iconBitmaps.insert_or_assign(ic, wb);
                     }
                 } catch (winrt::hresult_error const& e) {
                     wb = nullptr;
