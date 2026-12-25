@@ -8827,7 +8827,8 @@ static void UpdateNewTabShortcuts(bool discover) {
         t_shortcutRows.clear();
         return;
     }
-    if (discover) UpdateNavButtons(true);
+    static thread_local int navPass = 0;
+    if (discover && navPass++ % 10 == 0) UpdateNavButtons(true);
     static thread_local bool preloaded = false;
     if (!preloaded) {
         preloaded = true;
@@ -8926,7 +8927,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             // Experimental: the box sits in the toolbar, as an address bar would; suggestions drop down
             // from it. (Dia's own box, moved by a transform: no new element.)
             // Level with our toolbar buttons (they are in the toolbar's row), whatever the toolbar's own size.
-            if (discover || !r.nav.get())
+            if (discover && !r.nav.get())
                 for (auto n : FindNodes(L"diatweaksNavHistory")) {
                     auto b = Obj<mux::FrameworkElement>(n);
                     if (b && ShownOnScreen(b)) {
@@ -8976,18 +8977,23 @@ static void UpdateNewTabShortcuts(bool discover) {
 }
 
 // A New Tab page was just added: look for it on each frame for a while, before the frame is drawn.
+// Runs on every frame that is drawn, just before it is drawn, for as long as the tweak is on: a New Tab that
+// is shown (or created) gets its shortcuts and its box moved before its first frame, not on the next tick
+// (that was up to a second late, and showed as a flash). Frames are only drawn while something changes, so an
+// idle Dia costs nothing. New pages are looked for every 3rd frame.
 static thread_local winrt::event_token t_shortcutToken{};
 static thread_local int t_shortcutFrames = 0;
 static void ScheduleNewTabShortcuts() {
     if (!Engine_TweakOn(L"newTabShortcuts")) return;
-    t_shortcutFrames = 90;
+    t_shortcutFrames = 1 << 30;
     if (t_shortcutToken) return;
     t_shortcutToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
+        static thread_local int frame = 0;
         try {
-            UpdateNewTabShortcuts(true);
+            UpdateNewTabShortcuts(frame++ % 3 == 0);
         } catch (...) {
         }
-        if (--t_shortcutFrames <= 0) {
+        if (!Engine_TweakOn(L"newTabShortcuts")) {
             muxm::CompositionTarget::Rendering(t_shortcutToken);
             t_shortcutToken = {};
         }
@@ -10202,6 +10208,7 @@ bool Ui_Tick() {
         stage = "startPages";
         StyleStartPages();
         stage = "shortcuts";
+        ScheduleNewTabShortcuts();  // (once: it then runs on every frame)
         UpdateNewTabShortcuts(tick % 10 == 0);
         stage = "hiddenToolbar";
         UpdateHiddenToolbar();
