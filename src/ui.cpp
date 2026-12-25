@@ -8776,13 +8776,24 @@ static void RefillShortcuts() {
     for (auto& r : t_shortcutRows) FillShortcutRow(r);
 }
 
+// Puts back the box's and the card's own width (the toolbar option stretches both).
+static void ClearToolbarWidth(ShortcutRow& r, const mux::FrameworkElement& box) {
+    box.ClearValue(mux::FrameworkElement::WidthProperty());
+    box.ClearValue(mux::FrameworkElement::MaxWidthProperty());
+    if (auto c = r.card.get()) {
+        c.ClearValue(mux::FrameworkElement::WidthProperty());
+        c.ClearValue(mux::FrameworkElement::MaxWidthProperty());
+    }
+    r.widthSet = false;
+}
+
 static void RemoveShortcutRow(ShortcutRow& r) {
     for (auto& [w, v] : r.hidden)
         if (auto e = w.get()) e.Visibility(v);
     r.hidden.clear();
     if (auto box = r.box.get()) {
         box.RenderTransform(r.diaTransform);
-        if (r.widthSet) box.ClearValue(mux::FrameworkElement::WidthProperty());
+        if (r.widthSet) ClearToolbarWidth(r, box);
         box.Opacity(r.boxOpacity);
     }
     if (auto page = r.page.get()) {
@@ -8937,11 +8948,16 @@ static void UpdateNewTabShortcuts(bool discover) {
             }
             // Wider, like an address bar (put back when the option is off).
             double w = (std::max)(300.0, page.ActualWidth() - 300);  // from after the back buttons to before the right ones
-            if (!(std::abs(box.Width() - w) <= 1)) box.Width(w);  // (Width is NaN until set)
+            // Dia's box (and its card) are 592 wide on their own: stretch both.
+            auto stretch = [&](mux::FrameworkElement const& e) {
+                if (!(std::abs(e.MaxWidth() - w) <= 1)) e.MaxWidth(w);
+                if (!(std::abs(e.Width() - w) <= 1)) e.Width(w);  // (Width is NaN until set)
+            };
+            stretch(box);
+            if (auto c = r.card.get()) stretch(c);
             r.widthSet = true;
         } else if (r.widthSet) {
-            box.ClearValue(mux::FrameworkElement::WidthProperty());
-            r.widthSet = false;
+            ClearToolbarWidth(r, box);
         }
         if (r.up && std::abs(want - r.lift) > 0.5) {
             r.lift = want;
