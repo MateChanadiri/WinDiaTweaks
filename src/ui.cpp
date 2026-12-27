@@ -8818,6 +8818,30 @@ static muxc::Panel FindNewTabPage(mux::DependencyObject d, int depth = 0) {
     return nullptr;
 }
 
+// Roots of Dia's windows (kept weakly), for walking the live tree.
+static thread_local std::vector<winrt::weak_ref<mux::DependencyObject>> t_roots;
+static void RememberRoot(mux::DependencyObject d) {
+    while (auto p = muxm::VisualTreeHelper::GetParent(d)) d = p;
+    for (auto& w : t_roots)
+        if (w.get() == d) return;
+    t_roots.push_back(winrt::make_weak(d));
+}
+// Every New Tab page that is visible under d (it doesn't look inside hidden parts, nor inside a page found).
+static void ScanForPages(mux::DependencyObject d, std::vector<muxc::Panel>& out, int depth) {
+    int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+    for (int i = 0; i < n; i++) {
+        auto c = muxm::VisualTreeHelper::GetChild(d, i);
+        if (auto ui = c.try_as<mux::UIElement>())
+            if (ui.Visibility() != mux::Visibility::Visible) continue;
+        if (auto panel = c.try_as<muxc::Panel>())
+            if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(panel) == L"newTabPage") {
+                out.push_back(panel);
+                continue;
+            }
+        if (depth < 60) ScanForPages(c, out, depth + 1);
+    }
+}
+
 // discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
 // The shortcuts go onto the page as soon as the page exists, without waiting for Dia's search box.
 static void UpdateNewTabShortcuts(bool discover) {
@@ -8834,12 +8858,22 @@ static void UpdateNewTabShortcuts(bool discover) {
         preloaded = true;
         PreloadShortcutIcons();  // at Dia's start: the pictures are ready before the first New Tab
     }
-    if (discover)
-        for (auto h : FindNodes(L"VariantHost")) {
-            auto host = Obj<mux::FrameworkElement>(h);
-            if (!host || !ShownOnScreen(host)) continue;
-            auto page = FindNewTabPage(host);  // (a chat tab has no such page)
-            if (!page) continue;
+    if (discover) {
+        // Pages are found by walking Dia's live tree from the window's root: that sees a page the moment it is
+        // created. (FindNodes goes by notifications that arrive a few frames late: that was the flash.)
+        std::vector<muxc::Panel> pages;
+        static thread_local int slowPass = 0;
+        if (t_roots.empty() || slowPass++ % 20 == 0)
+            for (auto h : FindNodes(L"VariantHost")) {  // (also how the roots are learnt)
+                auto host = Obj<mux::FrameworkElement>(h);
+                if (!host) continue;
+                RememberRoot(host);
+                if (!ShownOnScreen(host)) continue;
+                if (auto page = FindNewTabPage(host)) pages.push_back(page);
+            }
+        for (auto& w : t_roots)
+            if (auto root = w.get()) ScanForPages(root, pages, 0);
+        for (auto& page : pages) {
             bool have = false;
             for (auto& r : t_shortcutRows)
                 if (r.page.get() == page) have = true;
@@ -8850,8 +8884,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.rows = muxc::StackPanel();
             r.rows.Spacing(4);
             r.rows.Opacity(0);  // shown once it has its place
-            // Letters only for now: pictures set up on a page that isn't on screen yet didn't load.
-            FillShortcutRow(r, false);
+            FillShortcutRow(r);  // (the pictures are decoded bitmaps kept from Dia's start: ready at once)
             r.layer = muxc::Canvas();
             r.layer.HorizontalAlignment(mux::HorizontalAlignment::Left);
             r.layer.VerticalAlignment(mux::VerticalAlignment::Top);
@@ -8862,9 +8895,9 @@ static void UpdateNewTabShortcuts(bool discover) {
             }
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
-            QueueRefill();  // now it's on the page: the pictures load
             Log("shortcuts: added to a New Tab page");
         }
+    }
     bool hideLogo = Engine_TweakOn(L"newTabHideLogo");
     bool inToolbar = Engine_TweakOn(L"newTabSearchInToolbar");
     for (auto& r : t_shortcutRows) {
@@ -8990,7 +9023,7 @@ static void ScheduleNewTabShortcuts() {
     t_shortcutToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
         static thread_local int frame = 0;
         try {
-            UpdateNewTabShortcuts(frame++ % 3 == 0);
+            UpdateNewTabShortcuts(frame++ % 2 == 0);
         } catch (...) {
         }
         if (!Engine_TweakOn(L"newTabShortcuts")) {
