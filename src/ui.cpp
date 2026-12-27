@@ -8722,29 +8722,35 @@ static muxc::Button NavButton(const mux::FrameworkElement& from, const wchar_t* 
 }
 
 static thread_local bool t_navButtons = false;
+// Adds (on) or removes our three buttons at the right end of one toolbar. True when something changed.
+static bool SetNavButtons(const muxc::Grid& grid, bool on) {
+    muxc::StackPanel right{nullptr};  // the strip at the toolbar's right end (downloads, extensions, ...)
+    for (auto const& c : grid.Children())
+        if (auto sp = c.try_as<muxc::StackPanel>(); sp && muxc::Grid::GetColumn(sp) == 2 && sp.Name().empty()) right = sp;
+    if (!right || right.Orientation() != muxc::Orientation::Horizontal) return false;
+    bool have = false;
+    for (auto const& c : right.Children())
+        if (IsNavButton(c)) have = true;
+    if (on && !have) {
+        right.Children().Append(NavButton(grid, L"diatweaksNavHistory", L"\uE81C", L"History", 'H', false));
+        right.Children().Append(NavButton(grid, L"diatweaksNavPrivate", L"\uE7B3", L"New private window", 'N', true));
+        right.Children().Append(NavButton(grid, L"diatweaksNavDownloads", L"\uE896", L"Downloads", 'J', false));
+        t_navButtons = true;
+        Log("shortcuts: toolbar buttons added");
+        return true;
+    }
+    if (!on && have) {
+        for (int i = (int)right.Children().Size() - 1; i >= 0; i--)
+            if (IsNavButton(right.Children().GetAt(i))) right.Children().RemoveAt(i);
+        return true;
+    }
+    return false;
+}
+
 static void UpdateNavButtons(bool on) {
     if (!on && !t_navButtons) return;
-    for (auto h : FindNodes(L"NavigationBarContent")) {
-        auto grid = Obj<muxc::Grid>(h);
-        if (!grid) continue;
-        muxc::StackPanel right{nullptr};  // the strip at the toolbar's right end (downloads, extensions, ...)
-        for (auto const& c : grid.Children())
-            if (auto sp = c.try_as<muxc::StackPanel>(); sp && muxc::Grid::GetColumn(sp) == 2 && sp.Name().empty()) right = sp;
-        if (!right || right.Orientation() != muxc::Orientation::Horizontal) continue;
-        bool have = false;
-        for (auto const& c : right.Children())
-            if (IsNavButton(c)) have = true;
-        if (on && !have) {
-            right.Children().Append(NavButton(grid, L"diatweaksNavHistory", L"\uE81C", L"History", 'H', false));
-            right.Children().Append(NavButton(grid, L"diatweaksNavPrivate", L"\uE7B3", L"New private window", 'N', true));
-            right.Children().Append(NavButton(grid, L"diatweaksNavDownloads", L"\uE896", L"Downloads", 'J', false));
-            t_navButtons = true;
-            Log("shortcuts: toolbar buttons added");
-        } else if (!on && have) {
-            for (int i = (int)right.Children().Size() - 1; i >= 0; i--)
-                if (IsNavButton(right.Children().GetAt(i))) right.Children().RemoveAt(i);
-        }
-    }
+    for (auto h : FindNodes(L"NavigationBarContent"))
+        if (auto grid = Obj<muxc::Grid>(h)) SetNavButtons(grid, on);
     if (!on) t_navButtons = false;
 }
 
@@ -8827,18 +8833,23 @@ static void RememberRoot(mux::DependencyObject d) {
     t_roots.push_back(winrt::make_weak(d));
 }
 // Every New Tab page that is visible under d (it doesn't look inside hidden parts, nor inside a page found).
-static void ScanForPages(mux::DependencyObject d, std::vector<muxc::Panel>& out, int depth) {
+static void ScanForPages(mux::DependencyObject d, std::vector<muxc::Panel>& out, std::vector<muxc::Grid>& bars, int depth) {
     int n = muxm::VisualTreeHelper::GetChildrenCount(d);
     for (int i = 0; i < n; i++) {
         auto c = muxm::VisualTreeHelper::GetChild(d, i);
         if (auto ui = c.try_as<mux::UIElement>())
             if (ui.Visibility() != mux::Visibility::Visible) continue;
-        if (auto panel = c.try_as<muxc::Panel>())
+        if (auto panel = c.try_as<muxc::Panel>()) {
             if (winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(panel) == L"newTabPage") {
                 out.push_back(panel);
                 continue;
             }
-        if (depth < 60) ScanForPages(c, out, depth + 1);
+            if (auto grid = panel.try_as<muxc::Grid>(); grid && grid.Name() == L"NavigationBarContent") {
+                bars.push_back(grid);
+                continue;
+            }
+        }
+        if (depth < 60) ScanForPages(c, out, bars, depth + 1);
     }
 }
 
@@ -8871,8 +8882,12 @@ static void UpdateNewTabShortcuts(bool discover) {
                 if (!ShownOnScreen(host)) continue;
                 if (auto page = FindNewTabPage(host)) pages.push_back(page);
             }
+        std::vector<muxc::Grid> bars;
         for (auto& w : t_roots)
-            if (auto root = w.get()) ScanForPages(root, pages, 0);
+            if (auto root = w.get()) ScanForPages(root, pages, bars, 0);
+        // The toolbar of a new tab gets its buttons in this same frame (they used to come 0.3-1 s late).
+        for (auto& bar : bars)
+            if (SetNavButtons(bar, true)) bar.UpdateLayout();
         for (auto& page : pages) {
             bool have = false;
             for (auto& r : t_shortcutRows)
@@ -8895,6 +8910,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             }
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
+            page.UpdateLayout();  // laid out now, not on the next frame
             Log("shortcuts: [timing] page found: size %.0fx%.0f children=%u opacity=%.2f (size 0 = found before layout = early enough)", page.ActualWidth(), page.ActualHeight(), (unsigned)page.Children().Size(), page.Opacity());
         }
     }
@@ -8908,6 +8924,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             r.page = {};
             continue;
         }
+        bool changed = false;
         auto box = r.box.get();
         if (!box) {
             // Dia's search box arrives a little after the page: take hold of it (before its first frame).
@@ -8921,6 +8938,7 @@ static void UpdateNewTabShortcuts(bool discover) {
                 box.RenderTransform(up);
                 r.up = up;
                 r.lift = kShortcutLift;
+                changed = true;
                 Log("shortcuts: [timing] box taken: size %.0fx%.0f (size 0 = before layout = early enough)", box.ActualWidth(), box.ActualHeight());
             }
         }
@@ -8936,12 +8954,14 @@ static void UpdateNewTabShortcuts(bool discover) {
                 if (fe.ActualWidth() >= 0.8 * page.ActualWidth() && fe.ActualHeight() >= 0.8 * page.ActualHeight()) continue;
                 r.hidden.push_back({winrt::make_weak(c), c.Visibility()});
                 c.Visibility(mux::Visibility::Collapsed);
+                changed = true;
             }
         } else if (!r.hidden.empty()) {
             for (auto& [w, v] : r.hidden)
                 if (auto e = w.get()) e.Visibility(v);
             r.hidden.clear();
         }
+        if (changed) page.UpdateLayout();
         if (page.ActualWidth() < 1) continue;
         bool rowsReady = *r.pending <= 0 || GetTickCount64() - r.born > 400;
         if (rowsReady) r.rows.Opacity(1);
