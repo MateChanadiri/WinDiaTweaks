@@ -8475,11 +8475,17 @@ static std::map<std::wstring, std::vector<uint8_t>> g_iconBytes;
 // very first frame: nothing to wait for, so nothing flashes.
 static thread_local std::map<std::wstring, muxm::Imaging::WriteableBitmap> t_iconBitmaps;
 static thread_local std::map<std::wstring, std::vector<std::function<void(muxm::Imaging::WriteableBitmap)>>> t_iconWaiters;
+// Pictures that can't be read (a web page instead of an image, an SVG): not tried again on every new tab.
+static thread_local std::set<std::wstring> t_iconFailed;
 
 // done runs on this (UI) thread, at once when the picture is ready, with null if it can't be read.
 static void LoadIconBitmap(const std::wstring& ic, std::function<void(muxm::Imaging::WriteableBitmap)> done) {
     if (auto hit = t_iconBitmaps.find(ic); hit != t_iconBitmaps.end()) {
         if (done) done(hit->second);
+        return;
+    }
+    if (t_iconFailed.count(ic)) {
+        if (done) done(nullptr);
         return;
     }
     bool already = t_iconWaiters.count(ic) > 0;
@@ -8506,6 +8512,7 @@ static void LoadIconBitmap(const std::wstring& ic, std::function<void(muxm::Imag
                     wb = nullptr;
                 }
                 if (wb) Log("shortcuts: icon ready: %s", N(ic).c_str());
+                if (!wb) t_iconFailed.insert(ic);
                 auto waiters = std::move(t_iconWaiters[ic]);
                 t_iconWaiters.erase(ic);
                 for (auto& f : waiters) f(wb);
@@ -8853,6 +8860,17 @@ static void ScanForPages(mux::DependencyObject d, std::vector<muxc::Panel>& out,
     }
 }
 
+// Moves the shortcuts to their place and lays them out at once, and only then shows them: shown before
+// their place is laid out, they would be drawn for one frame where they were (or at the corner).
+static void PlaceShortcutRows(ShortcutRow& r, double left, double top, bool show) {
+    if (!(std::abs(muxc::Canvas::GetLeft(r.rows) - left) <= 0.5) || !(std::abs(muxc::Canvas::GetTop(r.rows) - top) <= 0.5)) {
+        muxc::Canvas::SetLeft(r.rows, left);
+        muxc::Canvas::SetTop(r.rows, top);
+        r.layer.UpdateLayout();
+    }
+    if (show && r.rows.Opacity() < 1) r.rows.Opacity(1);
+}
+
 // discover: also look for New Tab pages that have no shortcuts yet (more work, so not on every tick).
 // The shortcuts go onto the page as soon as the page exists, without waiting for Dia's search box.
 static void UpdateNewTabShortcuts(bool discover) {
@@ -8964,12 +8982,11 @@ static void UpdateNewTabShortcuts(bool discover) {
         if (changed) page.UpdateLayout();
         if (page.ActualWidth() < 1) continue;
         bool rowsReady = *r.pending <= 0 || GetTickCount64() - r.born > 400;
-        if (rowsReady) r.rows.Opacity(1);
         double restH = r.restH > 0 ? r.restH : 120;
         if (!box || box.ActualWidth() < 1) {
             // Not there yet: where Dia will put it (about 52% down the page), so nothing jumps later.
-            muxc::Canvas::SetLeft(r.rows, (page.ActualWidth() - r.rows.Width()) / 2);
-            muxc::Canvas::SetTop(r.rows, page.ActualHeight() * 0.5233 + restH + kShortcutDrop + kShortcutGap - kShortcutLift);
+            PlaceShortcutRows(r, (page.ActualWidth() - r.rows.Width()) / 2,
+                              page.ActualHeight() * 0.5233 + restH + kShortcutDrop + kShortcutGap - kShortcutLift, rowsReady);
             continue;
         }
         auto at = box.TransformToVisual(r.layer).TransformPoint({0, 0});
@@ -9022,8 +9039,8 @@ static void UpdateNewTabShortcuts(bool discover) {
         // lifted box left free.
         double h = box.ActualHeight();
         if (r.restH <= 0 || h < r.restH - 0.5) r.restH = h;
-        muxc::Canvas::SetLeft(r.rows, (page.ActualWidth() - r.rows.Width()) / 2);
-        muxc::Canvas::SetTop(r.rows, natural + r.restH + kShortcutDrop + kShortcutGap - kShortcutLift);
+        PlaceShortcutRows(r, (page.ActualWidth() - r.rows.Width()) / 2,
+                          natural + r.restH + kShortcutDrop + kShortcutGap - kShortcutLift, rowsReady);
     }
     t_shortcutRows.erase(std::remove_if(t_shortcutRows.begin(), t_shortcutRows.end(),
                                         [](const ShortcutRow& r) { return !r.page.get(); }),
