@@ -8895,7 +8895,7 @@ static void UpdateNewTabShortcuts(bool discover) {
             }
             page.Children().Append(r.layer);
             t_shortcutRows.push_back(r);
-            Log("shortcuts: added to a New Tab page");
+            Log("shortcuts: [timing] page found: size %.0fx%.0f children=%u opacity=%.2f (size 0 = found before layout = early enough)", page.ActualWidth(), page.ActualHeight(), (unsigned)page.Children().Size(), page.Opacity());
         }
     }
     bool hideLogo = Engine_TweakOn(L"newTabHideLogo");
@@ -8921,6 +8921,7 @@ static void UpdateNewTabShortcuts(bool discover) {
                 box.RenderTransform(up);
                 r.up = up;
                 r.lift = kShortcutLift;
+                Log("shortcuts: [timing] box taken: size %.0fx%.0f (size 0 = before layout = early enough)", box.ActualWidth(), box.ActualHeight());
             }
         }
         // The page's other pieces (Dia's logo): hidden while "Hide Dia logo" is on, put back when it's off.
@@ -9022,10 +9023,16 @@ static void ScheduleNewTabShortcuts() {
     if (t_shortcutToken) return;
     t_shortcutToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
         static thread_local int frame = 0;
+        LARGE_INTEGER t0, t1, fq;
+        QueryPerformanceCounter(&t0);
         try {
             UpdateNewTabShortcuts(frame++ % 2 == 0);
         } catch (...) {
         }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&fq);
+        double ms = 1000.0 * (t1.QuadPart - t0.QuadPart) / fq.QuadPart;
+        if (ms > 6) Log("shortcuts: [timing] slow frame: %.1f ms", ms);
         if (!Engine_TweakOn(L"newTabShortcuts")) {
             muxm::CompositionTarget::Rendering(t_shortcutToken);
             t_shortcutToken = {};
