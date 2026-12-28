@@ -9052,6 +9052,41 @@ static void UpdateNewTabShortcuts(bool discover) {
 // is shown (or created) gets its shortcuts and its box moved before its first frame, not on the next tick
 // (that was up to a second late, and showed as a flash). Frames are only drawn while something changes, so an
 // idle Dia costs nothing. New pages are looked for every 3rd frame.
+// The log showed the page is always found one frame after it was first laid out (and drawn): the Rendering
+// event comes BEFORE layout in a frame, so a page created in that frame was drawn once untouched. LayoutUpdated
+// comes AFTER layout and before the frame is drawn: new pages are fixed there, in the frame they appear.
+static thread_local std::vector<winrt::weak_ref<mux::DependencyObject>> t_hookedRoots;
+static thread_local bool t_inLayoutHandler = false;
+static void HookLayoutUpdated() {
+    for (auto& w : t_roots) {
+        auto root = w.get();
+        if (!root) continue;
+        bool hooked = false;
+        for (auto& h : t_hookedRoots)
+            if (h.get() == root) hooked = true;
+        if (hooked) continue;
+        auto fe = root.try_as<mux::FrameworkElement>();
+        if (!fe) continue;
+        fe.LayoutUpdated([](auto&&, auto&&) {
+            if (t_inLayoutHandler || !Engine_TweakOn(L"newTabShortcuts")) return;
+            t_inLayoutHandler = true;  // (our own UpdateLayout calls raise it again)
+            LARGE_INTEGER t0, t1, fq;
+            QueryPerformanceCounter(&t0);
+            try {
+                UpdateNewTabShortcuts(true);
+            } catch (...) {
+            }
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&fq);
+            double ms = 1000.0 * (t1.QuadPart - t0.QuadPart) / fq.QuadPart;
+            if (ms > 10) Log("shortcuts: [timing] slow layout pass: %.1f ms", ms);
+            t_inLayoutHandler = false;
+        });
+        t_hookedRoots.push_back(winrt::make_weak(root));
+        Log("shortcuts: hooked a window's layout");
+    }
+}
+
 static thread_local winrt::event_token t_shortcutToken{};
 static thread_local int t_shortcutFrames = 0;
 static void ScheduleNewTabShortcuts() {
@@ -9060,6 +9095,8 @@ static void ScheduleNewTabShortcuts() {
     if (t_shortcutToken) return;
     t_shortcutToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
         static thread_local int frame = 0;
+        HookLayoutUpdated();
+        if (t_inLayoutHandler) return;
         LARGE_INTEGER t0, t1, fq;
         QueryPerformanceCounter(&t0);
         try {
